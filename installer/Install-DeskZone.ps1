@@ -12,7 +12,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $dataPath = Join-Path $env:LOCALAPPDATA 'DeskZone'
-$defaultInstallPath = 'D:\DeskZone'
+$defaultInstallPath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\DeskZone'
 $startupRegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $startupRegistryValueName = 'DeskZone'
 $uninstallRegistryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskZone'
@@ -59,13 +59,45 @@ function Assert-SafeInstallPath {
 
 function Stop-DeskZone {
     $processes = @(Get-Process -Name 'DeskZone' -ErrorAction SilentlyContinue)
+    if ($processes.Count -eq 0) {
+        return
+    }
+
     foreach ($process in $processes) {
-        if ($process.MainWindowHandle -ne 0) {
+        $executablePath = $null
+        try {
+            $executablePath = $process.Path
+        }
+        catch {
+            $executablePath = $null
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($executablePath) -and
+            (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
+            try {
+                # DeskZone's panel is a child of Explorer's WorkerW window, so
+                # Process.MainWindowHandle is 0. Ask a fresh process to signal
+                # the running instance to exit gracefully instead.
+                $quitProcess = Start-Process `
+                    -FilePath $executablePath `
+                    -ArgumentList '--quit' `
+                    -WindowStyle Hidden `
+                    -PassThru `
+                    -ErrorAction Stop
+                if (-not $quitProcess.WaitForExit(5000)) {
+                    try { $quitProcess.Kill() } catch { }
+                }
+            }
+            catch {
+                # Fall back to the normal close path below.
+            }
+        }
+        elseif ($process.MainWindowHandle -ne 0) {
             [void]$process.CloseMainWindow()
         }
     }
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
     while ([DateTime]::UtcNow -lt $deadline) {
         $remaining = @(Get-Process -Name 'DeskZone' -ErrorAction SilentlyContinue)
         if ($remaining.Count -eq 0) {
@@ -254,6 +286,16 @@ function Set-DeskZoneUninstallRegistration {
     Set-ItemProperty -Path $uninstallRegistryPath -Name InstallLocation -Value $InstallPath
     Set-ItemProperty -Path $uninstallRegistryPath -Name Publisher -Value 'DeskZone'
     Set-ItemProperty -Path $uninstallRegistryPath -Name UninstallString -Value $uninstallCommand
+    $displayVersion = ''
+    try {
+        $displayVersion = (Get-Item -LiteralPath $ExecutablePath).VersionInfo.FileVersion
+    }
+    catch {
+        $displayVersion = ''
+    }
+    if (-not [string]::IsNullOrWhiteSpace($displayVersion)) {
+        Set-ItemProperty -Path $uninstallRegistryPath -Name DisplayVersion -Value $displayVersion
+    }
     Set-ItemProperty -Path $uninstallRegistryPath -Name NoModify -Value 1 -Type DWord
     Set-ItemProperty -Path $uninstallRegistryPath -Name NoRepair -Value 1 -Type DWord
 }
@@ -312,7 +354,7 @@ function Install-DeskZone {
         foreach ($supportName in @('Install-DeskZone.ps1', 'Start-DeskZoneInstaller.ps1', 'Install-DeskZone.cmd')) {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $supportName) -Destination (Join-Path $stagePath $supportName) -Force
         }
-        foreach ($resourceName in @('DeskZoneLogo.ico', 'DeskZoneLogoCompact.png', 'InstallerFolderIcon.png')) {
+        foreach ($resourceName in @('DeskZoneLogo.ico', 'DeskZoneLogoCompact.png', 'InstallerFolderIcon.png', 'InstallerBackground.png')) {
             Copy-Item -LiteralPath (Resolve-InstallerResourcePath $resourceName) -Destination (Join-Path $stagePath $resourceName) -Force
         }
 
@@ -467,6 +509,41 @@ namespace DeskZoneInstaller
                     e.Graphics.DrawPath(stroke, path);
                 }
             }
+        }
+    }
+
+    public sealed class BrandArtworkPanel : Panel
+    {
+        public Image Artwork { get; set; }
+
+        public BrandArtworkPanel()
+        {
+            BackColor = Color.FromArgb(235, 244, 255);
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(BackColor);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (Artwork == null || Width < 1 || Height < 1)
+            {
+                return;
+            }
+
+            e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            var sourceHeight = Artwork.Height;
+            var sourceWidth = Math.Min(Artwork.Width,
+                (int)Math.Round(sourceHeight * (Width / (double)Height)));
+            var source = new Rectangle(0, 0, sourceWidth, sourceHeight);
+            var destination = new Rectangle(0, 0, Width, Height);
+            e.Graphics.DrawImage(Artwork, destination, source, GraphicsUnit.Pixel);
         }
     }
 
@@ -754,55 +831,60 @@ function Show-DeskZoneInstallWizard {
 
     $logoPath = Resolve-InstallerResourcePath 'DeskZoneLogoCompact.png'
     $folderIconPath = Resolve-InstallerResourcePath 'InstallerFolderIcon.png'
+    $backgroundPath = Resolve-InstallerResourcePath 'InstallerBackground.png'
     $iconPath = Resolve-InstallerResourcePath 'DeskZoneLogo.ico'
 
     $logoImage = [System.Drawing.Image]::FromFile($logoPath)
     $folderIconImage = [System.Drawing.Image]::FromFile($folderIconPath)
+    $backgroundStream = [System.IO.MemoryStream]::new([System.IO.File]::ReadAllBytes($backgroundPath))
+    $backgroundImage = [System.Drawing.Image]::FromStream($backgroundStream)
     $installerIcon = [System.Drawing.Icon]::new($iconPath)
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = '安装 DeskZone'
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'None'
-    $form.ClientSize = New-Object System.Drawing.Size(720, 470)
-    $form.MinimumSize = New-Object System.Drawing.Size(720, 470)
-    $form.MaximumSize = New-Object System.Drawing.Size(720, 470)
+    $form.ClientSize = New-Object System.Drawing.Size(780, 520)
+    $form.MinimumSize = New-Object System.Drawing.Size(780, 520)
+    $form.MaximumSize = New-Object System.Drawing.Size(780, 520)
     $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
     $form.BackColor = [System.Drawing.Color]::FromArgb(241, 246, 253)
     $form.KeyPreview = $true
     $form.Icon = $installerIcon
     $form.ShowIcon = $false
 
-    $header = New-Object DeskZoneInstaller.GlassPanel
-    $header.Dock = 'Top'
-    $header.Height = 56
-    $header.CornerRadius = 0
-    $header.SurfaceColor = [System.Drawing.Color]::White
-    $header.StrokeColor = [System.Drawing.Color]::Transparent
-    $header.StrokeWidth = 0
+    $brandPanel = New-Object DeskZoneInstaller.BrandArtworkPanel
+    $brandPanel.Artwork = $backgroundImage
+    $brandPanel.SetBounds(0, 0, 312, 520)
+    $form.Controls.Add($brandPanel)
+
+    $card = New-Object DeskZoneInstaller.GlassPanel
+    $card.SetBounds(324, 20, 436, 480)
+    $card.CornerRadius = 20
+    $card.SurfaceColor = [System.Drawing.Color]::White
+    $card.StrokeColor = [System.Drawing.Color]::FromArgb(210, 213, 228, 247)
+    $card.StrokeWidth = 1
+    $form.Controls.Add($card)
 
     $closeButton = New-InstallerWindowButton '×'
-    $header.Controls.Add($closeButton)
+    $closeButton.Dock = 'None'
+    $closeButton.SetBounds(384, 8, 40, 40)
+    $card.Controls.Add($closeButton)
 
     $headerIcon = New-Object System.Windows.Forms.PictureBox
     $headerIcon.Image = $logoImage
     $headerIcon.SizeMode = 'Zoom'
     $headerIcon.BackColor = [System.Drawing.Color]::Transparent
-    $headerIcon.SetBounds(28, 13, 30, 30)
-    $header.Controls.Add($headerIcon)
+    $headerIcon.SetBounds(24, 24, 34, 34)
+    $card.Controls.Add($headerIcon)
 
-    $headerTitle = New-InstallerLabel -Text '桌序 DeskZone' -FontSize 12 -Bold $true
-    $headerTitle.Location = New-Object System.Drawing.Point(68, 18)
-    $header.Controls.Add($headerTitle)
-    $form.Controls.Add($header)
+    $pageTitle = New-InstallerLabel -Text '安装 DeskZone' -FontSize 20 -Bold $true
+    $pageTitle.Location = New-Object System.Drawing.Point(68, 28)
+    $card.Controls.Add($pageTitle)
 
-    $card = New-Object DeskZoneInstaller.GlassPanel
-    $card.SetBounds(24, 72, 672, 374)
-    $card.CornerRadius = 18
-    $card.SurfaceColor = [System.Drawing.Color]::White
-    $card.StrokeColor = [System.Drawing.Color]::FromArgb(205, 220, 234, 250)
-    $card.StrokeWidth = 1
-    $form.Controls.Add($card)
+    $pageSubtitle = New-InstallerLabel -Text '选择程序存放位置，随后自动完成安装。' -FontSize 9 -Color ([System.Drawing.Color]::FromArgb(91, 112, 143))
+    $pageSubtitle.Location = New-Object System.Drawing.Point(24, 72)
+    $card.Controls.Add($pageSubtitle)
 
     $dragWindow = {
         param($sender, $eventArgs)
@@ -810,16 +892,12 @@ function Show-DeskZoneInstallWizard {
             [DeskZoneInstaller.WindowChrome]::Drag($form)
         }
     }
-    $header.Add_MouseDown($dragWindow)
-    $headerTitle.Add_MouseDown($dragWindow)
+    $brandPanel.Add_MouseDown($dragWindow)
+    $pageTitle.Add_MouseDown($dragWindow)
     $headerIcon.Add_MouseDown($dragWindow)
     $closeButton.Add_Click({ $form.Close() })
 
-    $pageTitle = New-InstallerLabel -Text '安装 DeskZone' -FontSize 22 -Bold $true
-    $pageTitle.Location = New-Object System.Drawing.Point(54, 100)
-    $card.Controls.Add($pageTitle)
-
-    $pathLabel = New-InstallerLabel -Text '安装位置' -FontSize 10 -Bold $true -Color ([System.Drawing.Color]::FromArgb(85, 105, 133))
+    $pathLabel = New-InstallerLabel -Text '程序安装位置' -FontSize 10 -Bold $true -Color ([System.Drawing.Color]::FromArgb(85, 105, 133))
     $card.Controls.Add($pathLabel)
 
     $pathContainer = New-Object DeskZoneInstaller.GlassPanel
@@ -832,7 +910,7 @@ function Show-DeskZoneInstallWizard {
     $folderIcon.Image = $folderIconImage
     $folderIcon.SizeMode = 'Zoom'
     $folderIcon.BackColor = [System.Drawing.Color]::Transparent
-    $folderIcon.SetBounds(16, 10, 30, 28)
+    $folderIcon.SetBounds(12, 10, 26, 26)
     $pathContainer.Controls.Add($folderIcon)
 
     $pathBox = New-Object System.Windows.Forms.TextBox
@@ -840,7 +918,7 @@ function Show-DeskZoneInstallWizard {
     $pathBox.BorderStyle = 'None'
     $pathBox.BackColor = [System.Drawing.Color]::FromArgb(252, 254, 255)
     $pathBox.ForeColor = [System.Drawing.Color]::FromArgb(11, 36, 71)
-    $pathBox.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11)
+    $pathBox.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
     $pathContainer.Controls.Add($pathBox)
 
     $browseButton = New-Object DeskZoneInstaller.GradientButton
@@ -856,6 +934,7 @@ function Show-DeskZoneInstallWizard {
     $browseButton.Add_Click({
         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
         $dialog.Description = '选择 DeskZone 程序安装位置'
+        $dialog.UseDescriptionForTitle = $true
         $selectedPath = Split-Path -Parent $pathBox.Text
         if (Test-Path -LiteralPath $selectedPath) {
             $dialog.SelectedPath = $selectedPath
@@ -866,8 +945,15 @@ function Show-DeskZoneInstallWizard {
         }
     })
 
-    $note = New-InstallerLabel -Text '升级会保留已有分类、设置与备份。' -FontSize 9 -Color ([System.Drawing.Color]::FromArgb(91, 112, 143))
-    $card.Controls.Add($note)
+    $policyPanel = New-Object DeskZoneInstaller.GlassPanel
+    $policyPanel.CornerRadius = 10
+    $policyPanel.SurfaceColor = [System.Drawing.Color]::FromArgb(239, 249, 246)
+    $policyPanel.StrokeColor = [System.Drawing.Color]::FromArgb(205, 211, 236, 226)
+    $policyPanel.StrokeWidth = 1
+    $card.Controls.Add($policyPanel)
+
+    $note = New-InstallerLabel -Text '升级时保留已有分类、设置与备份。' -FontSize 9 -Color ([System.Drawing.Color]::FromArgb(48, 112, 83))
+    $policyPanel.Controls.Add($note)
 
     $progress = New-Object DeskZoneInstaller.AccentProgressBar
     $progress.Value = 0
@@ -933,30 +1019,32 @@ function Show-DeskZoneInstallWizard {
 
         $width = $card.ClientSize.Width
         $height = $card.ClientSize.Height
-        $margin = 30
-        $browseWidth = 98
-        $buttonHeight = 44
-        $buttonGap = 12
+        $margin = 24
+        $browseWidth = 86
+        $buttonHeight = 46
+        $buttonGap = 10
         $actionTop = $height - 24 - $buttonHeight
-        $statusTop = $actionTop - 39
+        $statusTop = $actionTop - 70
         $progressTop = $statusTop - 20
-        $noteTop = $progressTop - 34
-        $inputTop = $noteTop - 76
+        $noteTop = $progressTop - 92
+        $inputTop = $noteTop - 72
         $labelTop = $inputTop - 28
-        $pathWidth = [Math]::Max(300, $width - ($margin * 2) - $browseWidth - $buttonGap)
+        $pathWidth = [Math]::Max(270, $width - ($margin * 2) - $browseWidth - $buttonGap)
 
-        $pageTitle.Location = New-Object System.Drawing.Point($margin, 27)
+        $pageTitle.Location = New-Object System.Drawing.Point(68, 28)
+        $pageSubtitle.Location = New-Object System.Drawing.Point($margin, 72)
         $pathLabel.Location = New-Object System.Drawing.Point($margin, $labelTop)
         $pathContainer.SetBounds($margin, $inputTop, $pathWidth, 48)
-        $folderIcon.SetBounds(14, 10, 30, 28)
-        $pathBox.SetBounds(52, 12, [Math]::Max(80, $pathWidth - 64), 24)
+        $folderIcon.SetBounds(12, 10, 26, 26)
+        $pathBox.SetBounds(48, 12, [Math]::Max(80, $pathWidth - 60), 24)
         $browseButton.SetBounds($margin + $pathWidth + $buttonGap, $inputTop, $browseWidth, 48)
-        $note.Location = New-Object System.Drawing.Point($margin, $noteTop)
+        $policyPanel.SetBounds($margin, $noteTop, $width - ($margin * 2), 40)
+        $note.Location = New-Object System.Drawing.Point(14, 11)
         $progress.SetBounds($margin, $progressTop, $width - ($margin * 2), 8)
         $status.Location = New-Object System.Drawing.Point($margin, $statusTop)
 
-        $secondaryWidth = 124
-        $primaryWidth = 148
+        $secondaryWidth = 112
+        $primaryWidth = 136
         $secondaryLeft = $width - $margin - $secondaryWidth
         $primaryLeft = $secondaryLeft - $buttonGap - $primaryWidth
         $installButton.SetBounds($primaryLeft, $actionTop, $primaryWidth, $buttonHeight)
@@ -1007,6 +1095,7 @@ function Show-DeskZoneInstallWizard {
 
             $status.Text = '安装完成。可立即打开 DeskZone。'
             $pageTitle.Text = '安装完成'
+            $pageSubtitle.Text = 'DeskZone 已经就绪，可以开始使用。'
             if ($installResult.DesktopShortcut.Created) {
                 $note.Text = '桌面和开始菜单快捷方式已就绪。'
             }
@@ -1039,8 +1128,8 @@ function Show-DeskZoneInstallWizard {
             $pathBox.ReadOnly = $false
             [System.Windows.Forms.MessageBox]::Show(
                 $form,
-                $_.Exception.Message,
-                'DeskZone 安装失败',
+                '安装未能完成。请检查安装位置后重试。' + "`r`n`r`n" + '详细信息已写入安装日志。',
+                '安装未完成',
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
         }
@@ -1054,6 +1143,8 @@ function Show-DeskZoneInstallWizard {
     finally {
         $logoImage.Dispose()
         $folderIconImage.Dispose()
+        $backgroundImage.Dispose()
+        $backgroundStream.Dispose()
         $installerIcon.Dispose()
         $form.Dispose()
     }
@@ -1065,50 +1156,55 @@ function Show-DeskZoneUninstallWizard {
     Initialize-InstallerVisualTypes
 
     $logoPath = Resolve-InstallerResourcePath 'DeskZoneLogoCompact.png'
+    $backgroundPath = Resolve-InstallerResourcePath 'InstallerBackground.png'
     $logoStream = [System.IO.MemoryStream]::new([System.IO.File]::ReadAllBytes($logoPath))
     $logoImage = [System.Drawing.Image]::FromStream($logoStream)
+    $backgroundStream = [System.IO.MemoryStream]::new([System.IO.File]::ReadAllBytes($backgroundPath))
+    $backgroundImage = [System.Drawing.Image]::FromStream($backgroundStream)
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = '卸载 DeskZone'
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'None'
-    $form.ClientSize = New-Object System.Drawing.Size(720, 470)
-    $form.MinimumSize = New-Object System.Drawing.Size(720, 470)
-    $form.MaximumSize = New-Object System.Drawing.Size(720, 470)
+    $form.ClientSize = New-Object System.Drawing.Size(780, 520)
+    $form.MinimumSize = New-Object System.Drawing.Size(780, 520)
+    $form.MaximumSize = New-Object System.Drawing.Size(780, 520)
     $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
     $form.BackColor = [System.Drawing.Color]::FromArgb(241, 246, 253)
     $form.KeyPreview = $true
     $form.ShowIcon = $false
 
-    $header = New-Object DeskZoneInstaller.GlassPanel
-    $header.Dock = 'Top'
-    $header.Height = 56
-    $header.CornerRadius = 0
-    $header.SurfaceColor = [System.Drawing.Color]::White
-    $header.StrokeColor = [System.Drawing.Color]::Transparent
-    $header.StrokeWidth = 0
-    $form.Controls.Add($header)
+    $brandPanel = New-Object DeskZoneInstaller.BrandArtworkPanel
+    $brandPanel.Artwork = $backgroundImage
+    $brandPanel.SetBounds(0, 0, 312, 520)
+    $form.Controls.Add($brandPanel)
+
+    $card = New-Object DeskZoneInstaller.GlassPanel
+    $card.SetBounds(324, 20, 436, 480)
+    $card.CornerRadius = 20
+    $card.SurfaceColor = [System.Drawing.Color]::White
+    $card.StrokeColor = [System.Drawing.Color]::FromArgb(210, 213, 228, 247)
+    $card.StrokeWidth = 1
+    $form.Controls.Add($card)
 
     $closeButton = New-InstallerWindowButton '×'
-    $header.Controls.Add($closeButton)
+    $closeButton.Dock = 'None'
+    $closeButton.SetBounds(384, 8, 40, 40)
+    $card.Controls.Add($closeButton)
     $headerIcon = New-Object System.Windows.Forms.PictureBox
     $headerIcon.Image = $logoImage
     $headerIcon.SizeMode = 'Zoom'
     $headerIcon.BackColor = [System.Drawing.Color]::Transparent
-    $headerIcon.SetBounds(28, 13, 30, 30)
-    $header.Controls.Add($headerIcon)
+    $headerIcon.SetBounds(24, 24, 34, 34)
+    $card.Controls.Add($headerIcon)
 
-    $headerTitle = New-InstallerLabel -Text '桌序 DeskZone' -FontSize 12 -Bold $true
-    $headerTitle.Location = New-Object System.Drawing.Point(68, 18)
-    $header.Controls.Add($headerTitle)
+    $pageTitle = New-InstallerLabel -Text '卸载 DeskZone' -FontSize 20 -Bold $true
+    $pageTitle.Location = New-Object System.Drawing.Point(68, 28)
+    $card.Controls.Add($pageTitle)
 
-    $card = New-Object DeskZoneInstaller.GlassPanel
-    $card.SetBounds(24, 72, 672, 374)
-    $card.CornerRadius = 18
-    $card.SurfaceColor = [System.Drawing.Color]::White
-    $card.StrokeColor = [System.Drawing.Color]::FromArgb(205, 220, 234, 250)
-    $card.StrokeWidth = 1
-    $form.Controls.Add($card)
+    $pageSubtitle = New-InstallerLabel -Text '此操作会移除程序文件与快捷方式。' -FontSize 9 -Color ([System.Drawing.Color]::FromArgb(91, 112, 143))
+    $pageSubtitle.Location = New-Object System.Drawing.Point(24, 72)
+    $card.Controls.Add($pageSubtitle)
 
     $dragWindow = {
         param($sender, $eventArgs)
@@ -1116,21 +1212,17 @@ function Show-DeskZoneUninstallWizard {
             [DeskZoneInstaller.WindowChrome]::Drag($form)
         }
     }
-    $header.Add_MouseDown($dragWindow)
-    $headerTitle.Add_MouseDown($dragWindow)
+    $brandPanel.Add_MouseDown($dragWindow)
+    $pageTitle.Add_MouseDown($dragWindow)
     $headerIcon.Add_MouseDown($dragWindow)
     $closeButton.Add_Click({ $form.Close() })
 
-    $pageTitle = New-InstallerLabel -Text '卸载 DeskZone' -FontSize 22 -Bold $true
-    $pageTitle.Location = New-Object System.Drawing.Point(30, 27)
-    $card.Controls.Add($pageTitle)
-
-    $pathLabel = New-InstallerLabel -Text '安装位置' -FontSize 10 -Bold $true -Color ([System.Drawing.Color]::FromArgb(85, 105, 133))
-    $pathLabel.Location = New-Object System.Drawing.Point(30, 108)
+    $pathLabel = New-InstallerLabel -Text '程序安装位置' -FontSize 10 -Bold $true -Color ([System.Drawing.Color]::FromArgb(85, 105, 133))
+    $pathLabel.Location = New-Object System.Drawing.Point(24, 128)
     $card.Controls.Add($pathLabel)
 
     $pathContainer = New-Object DeskZoneInstaller.GlassPanel
-    $pathContainer.SetBounds(30, 136, 612, 48)
+    $pathContainer.SetBounds(24, 156, 388, 48)
     $pathContainer.CornerRadius = 10
     $pathContainer.SurfaceColor = [System.Drawing.Color]::FromArgb(249, 251, 255)
     $pathContainer.StrokeColor = [System.Drawing.Color]::FromArgb(195, 214, 236, 255)
@@ -1144,27 +1236,35 @@ function Show-DeskZoneUninstallWizard {
     $pathBox.BackColor = [System.Drawing.Color]::FromArgb(249, 251, 255)
     $pathBox.ForeColor = [System.Drawing.Color]::FromArgb(11, 36, 71)
     $pathBox.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
-    $pathBox.SetBounds(16, 13, 576, 22)
+    $pathBox.SetBounds(16, 13, 352, 22)
     $pathContainer.Controls.Add($pathBox)
 
-    $note = New-InstallerLabel -Text '分类、设置和备份会保留。' -FontSize 10 -Color ([System.Drawing.Color]::FromArgb(48, 112, 83))
-    $note.Location = New-Object System.Drawing.Point(30, 204)
-    $card.Controls.Add($note)
+    $policyPanel = New-Object DeskZoneInstaller.GlassPanel
+    $policyPanel.SetBounds(24, 228, 388, 40)
+    $policyPanel.CornerRadius = 10
+    $policyPanel.SurfaceColor = [System.Drawing.Color]::FromArgb(239, 249, 246)
+    $policyPanel.StrokeColor = [System.Drawing.Color]::FromArgb(205, 211, 236, 226)
+    $policyPanel.StrokeWidth = 1
+    $card.Controls.Add($policyPanel)
+
+    $note = New-InstallerLabel -Text '分类、设置和备份会保留在 %LOCALAPPDATA%\DeskZone。' -FontSize 9 -Color ([System.Drawing.Color]::FromArgb(48, 112, 83))
+    $note.Location = New-Object System.Drawing.Point(14, 11)
+    $policyPanel.Controls.Add($note)
 
     $progress = New-Object DeskZoneInstaller.AccentProgressBar
-    $progress.SetBounds(30, 248, 612, 8)
+    $progress.SetBounds(24, 320, 388, 8)
     $progress.Value = 0
     $progress.Visible = $false
     $card.Controls.Add($progress)
 
     $status = New-InstallerLabel -Text '准备卸载' -FontSize 9 -Color ([System.Drawing.Color]::FromArgb(91, 112, 143))
-    $status.Location = New-Object System.Drawing.Point(30, 268)
+    $status.Location = New-Object System.Drawing.Point(24, 340)
     $status.Visible = $false
     $card.Controls.Add($status)
 
     $uninstallButton = New-Object DeskZoneInstaller.GradientButton
     $uninstallButton.Text = '卸载'
-    $uninstallButton.SetBounds(370, 306, 148, 44)
+    $uninstallButton.SetBounds(152, 410, 136, 46)
     $uninstallButton.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11, [System.Drawing.FontStyle]::Bold)
     $uninstallButton.ForeColor = [System.Drawing.Color]::White
     $uninstallButton.StartColor = [System.Drawing.Color]::FromArgb(215, 55, 65)
@@ -1174,7 +1274,7 @@ function Show-DeskZoneUninstallWizard {
 
     $cancelButton = New-Object DeskZoneInstaller.GradientButton
     $cancelButton.Text = '取消'
-    $cancelButton.SetBounds(530, 306, 112, 44)
+    $cancelButton.SetBounds(300, 410, 112, 46)
     $cancelButton.CornerRadius = 10
     $cancelButton.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
     $cancelButton.ForeColor = [System.Drawing.Color]::FromArgb(55, 75, 102)
@@ -1187,7 +1287,7 @@ function Show-DeskZoneUninstallWizard {
 
     $finishButton = New-Object DeskZoneInstaller.GradientButton
     $finishButton.Text = '完成'
-    $finishButton.SetBounds(494, 306, 148, 44)
+    $finishButton.SetBounds(300, 410, 112, 46)
     $finishButton.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
     $finishButton.ForeColor = [System.Drawing.Color]::FromArgb(55, 75, 102)
     $finishButton.StartColor = [System.Drawing.Color]::FromArgb(247, 250, 255)
@@ -1215,7 +1315,8 @@ function Show-DeskZoneUninstallWizard {
         try {
             Uninstall-DeskZone -ProgressReporter $reportProgress
             $pageTitle.Text = '卸载完成'
-            $note.Text = '用户数据已保留在 %LOCALAPPDATA%\DeskZone。'
+            $pageSubtitle.Text = 'DeskZone 程序已移除。'
+            $note.Text = '分类、设置和备份仍保留在 %LOCALAPPDATA%\DeskZone。'
             $pathLabel.Visible = $false
             $pathContainer.Visible = $false
             $progress.Visible = $false
@@ -1236,8 +1337,8 @@ function Show-DeskZoneUninstallWizard {
             $closeButton.Enabled = $true
             [System.Windows.Forms.MessageBox]::Show(
                 $form,
-                $_.Exception.Message,
-                'DeskZone 卸载失败',
+                '卸载未能完成。请检查安装目录权限后重试。' + "`r`n`r`n" + '详细信息已写入卸载日志。',
+                '卸载未完成',
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
         }
@@ -1251,6 +1352,8 @@ function Show-DeskZoneUninstallWizard {
     finally {
         $logoImage.Dispose()
         $logoStream.Dispose()
+        $backgroundImage.Dispose()
+        $backgroundStream.Dispose()
         $form.Dispose()
     }
 }

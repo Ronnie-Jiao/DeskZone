@@ -28,6 +28,7 @@ public sealed class CategoryViewModel : BindableBase
     public string? Color => _model.Color;
     public bool IsSystem => _model.IsSystem;
     public bool IsRecentlyOpened => string.Equals(_model.SystemKey, SystemCategoryKeys.RecentlyOpened, StringComparison.Ordinal);
+    public bool IsUnclassified => string.Equals(_model.SystemKey, SystemCategoryKeys.Unclassified, StringComparison.Ordinal);
     public ObservableCollection<DesktopItemViewModel> Items { get; } = new();
     public ObservableCollection<DesktopItemViewModel> VisibleItems { get; } = new();
 
@@ -69,6 +70,7 @@ public sealed class CategoryViewModel : BindableBase
         RaisePropertyChanged(nameof(Color));
         RaisePropertyChanged(nameof(IsSystem));
         RaisePropertyChanged(nameof(IsRecentlyOpened));
+        RaisePropertyChanged(nameof(IsUnclassified));
     }
 
     public void SetExpanded(bool expanded)
@@ -84,7 +86,7 @@ public sealed class CategoryViewModel : BindableBase
             Items.Add(new DesktopItemViewModel(
                 item,
                 isRecentItem: IsRecentlyOpened,
-                canReorder: !IsSystem,
+                canReorder: !IsSystem || IsUnclassified,
                 showFileExtensions: _showFileExtensions));
         }
 

@@ -18,7 +18,21 @@ public sealed class CategoryService : ICategoryService
     {
         var recent = await EnsureRecentlyOpenedCategoryAsync(cancellationToken);
         var userCategories = await _store.GetCategoriesAsync(includeSystem: false, cancellationToken);
-        return new[] { recent }.Concat(userCategories).ToArray();
+        var categories = new List<Category> { recent };
+        categories.AddRange(userCategories);
+
+        // Deleting a non-empty category moves its items here. Keep the system
+        // category visible once it exists so those items never disappear from
+        // the panel; it is still read-only for rename/delete operations.
+        var unclassified = await _store.GetSystemCategoryAsync(
+            SystemCategoryKeys.Unclassified,
+            cancellationToken);
+        if (unclassified is not null)
+        {
+            categories.Add(unclassified);
+        }
+
+        return categories;
     }
 
     public async Task<Category> CreateAsync(string name, string? color = null, CancellationToken cancellationToken = default)

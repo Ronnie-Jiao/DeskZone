@@ -11,7 +11,6 @@ public sealed class SqliteConnectionFactory
         {
             DataSource = paths.DatabasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
             Pooling = true
         }.ToString();
     }

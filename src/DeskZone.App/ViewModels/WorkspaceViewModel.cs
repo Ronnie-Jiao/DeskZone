@@ -32,6 +32,11 @@ public sealed class WorkspaceViewModel : BindableBase
     private WorkspaceDisplayMode _displayMode = WorkspaceDisplayMode.Custom;
     private int _recentItemsDisplayLimit = DefaultRecentItemsDisplayLimit;
     private bool _showFileExtensions;
+    private SmartImportUndoBatch? _lastSmartImportUndo;
+
+    private sealed record SmartImportUndoBatch(
+        IReadOnlyList<ManagedMoveRecord> Moves,
+        Guid? CreatedCategoryId);
 
     public WorkspaceViewModel(
         LocalBackend backend,
@@ -125,7 +130,11 @@ public sealed class WorkspaceViewModel : BindableBase
 
     public bool CanSwitchMode => !IsBusy;
 
+    public void ShowStatus(string message) => StatusMessage = message;
+
     public bool CanSmartImport => IsCustomMode && !IsBusy;
+
+    public bool CanUndoSmartImport => _lastSmartImportUndo is not null;
 
     public async Task SetDisplayModeAsync(
         WorkspaceDisplayMode mode,
@@ -484,21 +493,51 @@ public sealed class WorkspaceViewModel : BindableBase
         IEnumerable<string> paths,
         CancellationToken cancellationToken = default)
     {
+        var pathList = (paths ?? Array.Empty<string>())
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (pathList.Length == 0)
+        {
+            return new MoveItemsResult(0, Array.Empty<AddReferenceFailure>());
+        }
+
         IsBusy = true;
         try
         {
-            var result = await _backend.Items.MovePathsIntoCategoryAsync(category.Id, paths, cancellationToken);
-            if (result.Moved > 0 && !category.IsExpanded)
+            var moved = 0;
+            var skipped = 0;
+            var failures = new List<AddReferenceFailure>();
+            // Move in small batches so a large drag does not hold the UI thread
+            // in one long service call; the expensive reload happens once below.
+            const int batchSize = 50;
+            for (var offset = 0; offset < pathList.Length; offset += batchSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var batch = pathList.Skip(offset).Take(batchSize).ToArray();
+                StatusMessage = pathList.Length > batchSize
+                    ? $"正在移动项目到收纳目录（{Math.Min(offset + batchSize, pathList.Length)}/{pathList.Length}）…"
+                    : "正在移动项目到收纳目录…";
+                var batchResult = await _backend.Items.MovePathsIntoCategoryAsync(
+                    category.Id,
+                    batch,
+                    cancellationToken);
+                moved += batchResult.Moved;
+                skipped += batchResult.Skipped;
+                failures.AddRange(batchResult.Failures);
+            }
+
+            if (moved > 0 && !category.IsExpanded)
             {
                 await _backend.Categories.SetCollapsedAsync(category.Id, false, cancellationToken);
                 category.SetExpanded(true);
             }
 
             await ReloadAsync(cancellationToken);
-            StatusMessage = result.Failures.Count == 0
-                ? $"已移动 {result.Moved} 个项目到“{category.Name}”。"
-                : $"已移动 {result.Moved} 个项目到“{category.Name}”，{result.Failures.Count} 个项目未移动。";
-            return result;
+            StatusMessage = failures.Count == 0
+                ? $"已移动 {moved} 个项目到“{category.Name}”。"
+                : $"已移动 {moved} 个项目到“{category.Name}”，{failures.Count} 个项目未移动。";
+            return new MoveItemsResult(moved, failures, skipped);
         }
         finally
         {
@@ -592,52 +631,138 @@ public sealed class WorkspaceViewModel : BindableBase
 
     /// <summary>
     /// 智能导入：枚举桌面顶层项目，按名称与类型特征匹配到用户自定义分类，并剪切移动到对应分类。
-    /// 匹配不上的项目保留在桌面。返回 null 表示当前还没有可用的自定义分类。
+    /// 匹配不上的项目统一归入“其他”；已有“其他”或“其它”分类时复用。
     /// </summary>
-    public async Task<SmartImportResult?> SmartImportFromDesktopAsync(CancellationToken cancellationToken = default)
+    public async Task<SmartImportResult> SmartImportFromDesktopAsync(
+        Func<DuplicateNameConflict, DuplicateNameDecision>? resolveConflict = null,
+        CancellationToken cancellationToken = default)
     {
         if (IsSmartMode)
         {
             throw new InvalidOperationException("智能导入只适用于自定义分类，请先切换到“自定义”。");
         }
 
-        var targets = Categories
-            .Where(category => !category.IsSystem)
+        var userCategories = Categories.Where(category => !category.IsSystem).ToArray();
+        var otherCategory = userCategories.FirstOrDefault(category => category.PersistedName.Trim() == "其他")
+            ?? userCategories.FirstOrDefault(category => category.PersistedName.Trim() == "其它");
+        var targets = userCategories
+            .Where(category => category.PersistedName.Trim() is not ("其他" or "其它"))
             .Select((category, index) => new SmartImportTarget(category.Id, category.Name, index))
             .ToArray();
-        if (targets.Length == 0)
-        {
-            StatusMessage = "还没有创建分类，请先新建分类再使用智能导入。";
-            return null;
-        }
 
         var plan = SmartImportService.BuildPlan(targets, SmartImportService.EnumerateDesktopPaths());
-        if (plan.Assignments.Count == 0)
+        if (plan.CandidateCount == 0)
         {
-            StatusMessage = plan.CandidateCount == 0
-                ? "桌面上没有可以导入的项目。"
-                : $"桌面上的 {plan.CandidateCount} 个项目都没有匹配到分类，已保留在桌面。";
-            return new SmartImportResult(plan.CandidateCount, 0, 0, plan.Assignments, plan.UnmatchedPaths);
+            StatusMessage = "桌面上没有可以导入的项目。";
+            return new SmartImportResult(
+                0, 0, 0, Array.Empty<SmartImportCategoryResult>(), Array.Empty<AddReferenceFailure>());
         }
 
         IsBusy = true;
         try
         {
             var moved = 0;
-            var failed = 0;
-            foreach (var assignment in plan.Assignments)
+            var skipped = 0;
+            var failures = new List<AddReferenceFailure>();
+            var categoryResults = new List<SmartImportCategoryResult>();
+            var assignments = plan.Assignments.ToList();
+            Guid? createdOtherCategoryId = null;
+            if (plan.UnmatchedPaths.Count > 0)
+            {
+                if (otherCategory is null)
+                {
+                    var created = await _backend.Categories.CreateAsync("其他", "#126FF7", cancellationToken);
+                    otherCategory = new CategoryViewModel(created, Array.Empty<DesktopItem>(), _showFileExtensions);
+                    Categories.Add(otherCategory);
+                    ApplySearchFilter();
+                    createdOtherCategoryId = created.Id;
+                }
+
+                assignments.Add(new SmartImportAssignment(otherCategory.Id, otherCategory.PersistedName, plan.UnmatchedPaths));
+            }
+
+            var undoMoves = new List<ManagedMoveRecord>();
+            var undoableMoved = 0;
+            var nonUndoableMoved = 0;
+            foreach (var assignment in assignments)
             {
                 var result = await _backend.Items.MovePathsIntoCategoryAsync(
                     assignment.CategoryId,
                     assignment.Paths,
-                    cancellationToken);
+                    cancellationToken,
+                    resolveConflict);
                 moved += result.Moved;
-                failed += result.Failures.Count;
+                skipped += result.Skipped;
+                failures.AddRange(result.Failures);
+                categoryResults.Add(new SmartImportCategoryResult(assignment.CategoryName, result.Moved));
+                undoMoves.AddRange(result.UndoableMoves);
+                undoableMoved += result.UndoableMoves.Count;
+                nonUndoableMoved += result.NonUndoableMoved;
             }
 
+            _lastSmartImportUndo = undoMoves.Count > 0
+                ? new SmartImportUndoBatch(undoMoves, createdOtherCategoryId)
+                : null;
+
             await ReloadAsync(cancellationToken);
-            StatusMessage = $"智能导入完成：已移动 {moved} 个项目到 {plan.Assignments.Count} 个分类。";
-            return new SmartImportResult(plan.CandidateCount, moved, failed, plan.Assignments, plan.UnmatchedPaths);
+            StatusMessage = undoableMoved > 0
+                ? $"智能导入完成：已移动 {moved} 个项目，跳过 {skipped} 个同名项目；可按 Ctrl+Z 撤销。"
+                : $"智能导入完成：已移动 {moved} 个项目，跳过 {skipped} 个同名项目。";
+            return new SmartImportResult(
+                plan.CandidateCount,
+                moved,
+                skipped,
+                categoryResults,
+                failures,
+                undoableMoved,
+                nonUndoableMoved);
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    /// <summary>撤销最近一次智能导入：把可逆的项目移回桌面，并清理本次新建的“其他”分类。</summary>
+    public async Task<ManagedMoveUndoResult> UndoLastSmartImportAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var batch = _lastSmartImportUndo;
+        if (batch is null)
+        {
+            throw new InvalidOperationException("没有可撤销的智能导入。");
+        }
+
+        if (IsBusy)
+        {
+            throw new InvalidOperationException("正在处理其他操作，请稍后再撤销。");
+        }
+
+        IsBusy = true;
+        try
+        {
+            var result = await _backend.Items.UndoManagedMovesAsync(batch.Moves, cancellationToken);
+            if (batch.CreatedCategoryId is Guid categoryId)
+            {
+                try
+                {
+                    await _backend.Categories.DeleteAsync(
+                        categoryId,
+                        CategoryDeleteMode.RejectIfNotEmpty,
+                        cancellationToken: cancellationToken);
+                }
+                catch
+                {
+                    // The category may now hold other items; leave it in place.
+                }
+            }
+
+            _lastSmartImportUndo = null;
+            await ReloadAsync(cancellationToken);
+            StatusMessage = result.Failures.Count == 0
+                ? $"已撤销智能导入：恢复 {result.Restored} 个项目到桌面。"
+                : $"已撤销智能导入：恢复 {result.Restored} 个项目，{result.Failures.Count} 个未能恢复。";
+            return result;
         }
         finally
         {
@@ -847,6 +972,29 @@ public sealed class WorkspaceViewModel : BindableBase
             }
 
             return removed;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task RemoveRecentItemAsync(
+        DesktopItemViewModel item,
+        CancellationToken cancellationToken = default)
+    {
+        if (!item.IsRecentItem)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            await _backend.Items.RemoveRecentlyOpenedItemAsync(item.Id, cancellationToken);
+            await ReloadRecentlyOpenedItemsAsync(cancellationToken);
+            ApplySearchFilter();
+            StatusMessage = $"已从“最近打开”移除“{item.Name}”，真实文件未删除。";
         }
         finally
         {

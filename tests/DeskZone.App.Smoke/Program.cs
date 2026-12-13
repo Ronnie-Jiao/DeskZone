@@ -279,41 +279,58 @@ internal static class Program
 
     private static void VerifyCardRowsFillFromLeft()
     {
-        const double availableWidth = 450;
-        var converter = new AdaptiveCardWidthConverter();
-        var cardWidth = (double)converter.Convert(
-            availableWidth,
-            typeof(double),
-            null,
-            System.Globalization.CultureInfo.InvariantCulture);
-        var wrapPanel = new WrapPanel { Width = availableWidth };
-        for (var index = 0; index < 11; index++)
+        const double fractionalWidth = 518.6666667;
+        const int columns = 6;
+        var panel = CreateCardPanel(18);
+        Measure(panel, fractionalWidth);
+
+        var positions = panel.Children
+            .OfType<Border>()
+            .Select(card => card.TranslatePoint(new Point(0, 0), panel))
+            .ToArray();
+
+        Require(positions.Take(columns).All(position => Math.Abs(position.Y - positions[0].Y) < 0.1),
+            "the first row should keep all six columns at a fractional width");
+        Require(positions.Skip(columns).Take(columns).All(position => Math.Abs(position.Y - positions[columns].Y) < 0.1),
+            "the second row should start only after the first row is full");
+        Require(positions[columns * 2].Y > positions[columns].Y,
+            "the third row should wrap only after the second row is full");
+        var rightmost = (Border)panel.Children[columns - 1];
+        Require(positions[columns - 1].X + rightmost.ActualWidth <= fractionalWidth + 0.01,
+            "the last column overflowed the panel width");
+        var firstRowX = positions.Take(columns).Select(position => position.X).ToArray();
+        Require(firstRowX.Zip(firstRowX.Skip(1), (left, right) => right > left).All(isIncreasing => isIncreasing),
+            "cards should be laid out from left to right");
+
+        var narrowPanel = CreateCardPanel(6);
+        Measure(narrowPanel, 320);
+        var narrowRows = narrowPanel.Children
+            .OfType<Border>()
+            .Select(card => Math.Round(card.TranslatePoint(new Point(0, 0), narrowPanel).Y, 2))
+            .ToArray();
+        Require(narrowRows.Take(3).All(y => y == narrowRows[0]) && narrowRows[3] > narrowRows[0],
+            "a narrow panel should keep three columns instead of dropping the last one");
+        Console.WriteLine("PASS: cards fill each row from the left, keep the full column count at fractional widths and wrap only after the row is full.");
+    }
+
+    private static AdaptiveCardPanel CreateCardPanel(int count)
+    {
+        var panel = new AdaptiveCardPanel();
+        for (var index = 0; index < count; index++)
         {
-            wrapPanel.Children.Add(new Border
+            panel.Children.Add(new Border
             {
-                Width = cardWidth,
-                Height = 72,
+                MinHeight = 72,
                 Margin = new Thickness(3)
             });
         }
+        return panel;
+    }
 
-        wrapPanel.Measure(new Size(availableWidth, 1000));
-        wrapPanel.Arrange(new Rect(0, 0, availableWidth, 1000));
-        var positions = wrapPanel.Children
-            .OfType<Border>()
-            .Select(card => card.TranslatePoint(new Point(0, 0), wrapPanel))
-            .ToArray();
-
-        Require(positions.Take(5).All(position => Math.Abs(position.Y - positions[0].Y) < 0.1),
-            "the first row should fit five cards");
-        Require(positions.Skip(5).Take(5).All(position => Math.Abs(position.Y - positions[5].Y) < 0.1),
-            "the second row should fit the next five cards");
-        Require(positions[10].Y > positions[5].Y,
-            "the final card should wrap only after the preceding row is full");
-        var firstRowX = positions.Take(5).Select(position => position.X).ToArray();
-        Require(firstRowX.Zip(firstRowX.Skip(1), (left, right) => right > left).All(isIncreasing => isIncreasing),
-            "cards should be laid out from left to right");
-        Console.WriteLine("PASS: cards fill each row from the left and wrap only after the row is full.");
+    private static void Measure(AdaptiveCardPanel panel, double width)
+    {
+        panel.Measure(new Size(width, 2000));
+        panel.Arrange(new Rect(0, 0, width, 2000));
     }
 
     private static void Layout(FrameworkElement root)
@@ -417,8 +434,9 @@ internal static class Program
         {
             paths, new SqliteStorageInitializer(paths, connections, backup), store,
             new JsonSettingsStore(paths.RootDirectory), backup,
-            new DataTransferService(paths, connections, backup), new CategoryService(store),
-            new DesktopItemService(store, paths.ManagedStorageDirectory, shortcutTargetResolver), new LayoutService(store), new FileSystemChangeMonitor()
+            new DataTransferService(paths, connections, backup), new CategoryFolderExportService(store),
+            new CategoryService(store), new DesktopItemService(store, paths.ManagedStorageDirectory, shortcutTargetResolver),
+            new LayoutService(store), new FileSystemChangeMonitor()
         });
     }
 

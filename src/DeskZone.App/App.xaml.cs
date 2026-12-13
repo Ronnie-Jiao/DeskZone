@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Windows.Threading;
 using DeskZone.Shell;
 using DeskZone.Storage;
 using MessageBox = System.Windows.MessageBox;
@@ -13,11 +14,14 @@ public partial class App : System.Windows.Application
     // share one instance lock. Keep the existing release name for compatibility.
     private const string SingleInstanceMutexName = "Local\\DeskZone.SingleInstance";
     private const string LegacyDebugMutexName = "Local\\DeskZone.Debug.SingleInstance";
+    private const string QuitEventName = "Local\\DeskZone.Quit";
     private const int ShowWindowRestoreCommand = 9;
     private const int ShowWindowShowCommand = 5;
     private static readonly uint ShowExistingMessage = RegisterWindowMessage("DeskZone.ShowExisting");
+    private static readonly uint QuitExistingMessage = RegisterWindowMessage("DeskZone.QuitExisting");
     private static Mutex? _singleInstanceMutex;
     private static Mutex? _legacyDebugMutex;
+    private static EventWaitHandle? _quitEvent;
 
     public LocalBackend Backend { get; private set; } = null!;
 
@@ -50,10 +54,27 @@ public partial class App : System.Windows.Application
     private delegate bool EnumWindowsProc(IntPtr windowHandle, IntPtr lParam);
 
     public static uint ShowExistingMessageId => ShowExistingMessage;
+    public static uint QuitExistingMessageId => QuitExistingMessage;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        AppLog.Info($"DeskZone 启动，版本 {typeof(App).Assembly.GetName().Version}，进程 {Environment.ProcessId}。");
+
+        if (e.Args.Any(argument => string.Equals(argument, "--quit", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (!TrySignalQuitEvent())
+            {
+                SignalExistingInstance(QuitExistingMessage, showExisting: false);
+            }
+
+            Shutdown();
+            return;
+        }
 
         _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out var createdNew);
         if (!createdNew)
@@ -73,6 +94,13 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // Create the quit event before initializing the backend so the
+        // installer can request a graceful exit even during a slow startup.
+        _quitEvent = new EventWaitHandle(
+            initialState: false,
+            EventResetMode.AutoReset,
+            QuitEventName);
+
         try
         {
             var shortcutTargetResolver = new WindowsShortcutTargetResolver();
@@ -85,12 +113,14 @@ public partial class App : System.Windows.Application
                 new WindowsDesktopHostService(),
                 shortcutTargetResolver);
             MainWindow = window;
+            StartQuitWatcher(window);
             window.Show();
         }
         catch (Exception ex)
         {
+            AppLog.Error("本地数据初始化失败", ex);
             MessageBox.Show(
-                $"DeskZone 本地数据初始化失败。\n\n{ex.Message}\n\n应用尚未执行任何文件整理操作。",
+                $"DeskZone 本地数据初始化失败。\n\n{ex.Message}\n\n应用尚未执行任何文件整理操作。\n\n日志：{AppLog.DirectoryPath}",
                 "DeskZone 启动失败",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
@@ -98,9 +128,50 @@ public partial class App : System.Windows.Application
         }
     }
 
+    private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        AppLog.Error("界面线程未处理异常", e.Exception);
+        e.Handled = true;
+        try
+        {
+            MessageBox.Show(
+                $"DeskZone 遇到未处理错误，已记录到日志：\n{AppLog.DirectoryPath}\n\n应用将退出，请重新启动。",
+                "DeskZone 运行异常",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+        catch
+        {
+            // Ignore a secondary failure while reporting the original one.
+        }
+
+        try
+        {
+            Current.Shutdown(-1);
+        }
+        catch
+        {
+            // The process will exit after the dispatcher unwinds.
+        }
+    }
+
+    private static void OnAppDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        AppLog.Error("进程未处理异常", e.ExceptionObject as Exception);
+    }
+
+    private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        AppLog.Error("未观察的任务异常", e.Exception);
+        e.SetObserved();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        AppLog.Info($"DeskZone 退出，代码 {e.ApplicationExitCode}。");
         Backend?.Dispose();
+        _quitEvent?.Dispose();
+        _quitEvent = null;
         _legacyDebugMutex?.Dispose();
         _legacyDebugMutex = null;
         _singleInstanceMutex?.Dispose();
@@ -108,35 +179,90 @@ public partial class App : System.Windows.Application
         base.OnExit(e);
     }
 
-    private static void SignalExistingInstance()
+    private static bool TrySignalQuitEvent()
+    {
+        try
+        {
+            using var quitEvent = EventWaitHandle.OpenExisting(QuitEventName);
+            quitEvent.Set();
+            return true;
+        }
+        catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static void StartQuitWatcher(MainWindow window)
+    {
+        var quitEvent = _quitEvent;
+        if (quitEvent is null)
+        {
+            return;
+        }
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                while (quitEvent.WaitOne())
+                {
+                    if (window.Dispatcher.HasShutdownStarted)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        window.Dispatcher.BeginInvoke(new Action(window.RequestExitFromExternal));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        return;
+                    }
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // The application is already shutting down.
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "DeskZone quit watcher"
+        };
+        thread.Start();
+    }
+
+    private static void SignalExistingInstance() =>
+        SignalExistingInstance(ShowExistingMessage, showExisting: true);
+
+    private static void SignalExistingInstance(uint message, bool showExisting)
     {
         var currentProcessId = (uint)Environment.ProcessId;
-        var signaled = false;
 
         EnumWindows((windowHandle, _) =>
         {
-            if (TrySignalWindow(windowHandle, currentProcessId))
-            {
-                signaled = true;
-                return false;
-            }
+            TrySignalWindow(windowHandle, currentProcessId, message, showExisting);
 
             EnumChildWindows(windowHandle, (childHandle, _) =>
             {
-                if (TrySignalWindow(childHandle, currentProcessId))
-                {
-                    signaled = true;
-                    return false;
-                }
+                TrySignalWindow(childHandle, currentProcessId, message, showExisting);
 
+                // Keep walking: the first matching child may be a hidden
+                // helper window, and the real WPF panel can be a later child.
                 return true;
             }, IntPtr.Zero);
 
-            return !signaled;
+            return true;
         }, IntPtr.Zero);
     }
 
-    private static bool TrySignalWindow(IntPtr windowHandle, uint currentProcessId)
+    private static bool TrySignalWindow(
+        IntPtr windowHandle,
+        uint currentProcessId,
+        uint message,
+        bool showExisting)
     {
         if (windowHandle == IntPtr.Zero ||
             GetWindowThreadProcessId(windowHandle, out var processId) == 0 ||
@@ -158,12 +284,16 @@ public partial class App : System.Windows.Application
             return false;
         }
 
-        // A pinned taskbar shortcut starts a second process. Restore the existing
-        // window immediately, then let its WPF hook repair the current mode/parent.
-        _ = ShowWindow(windowHandle, ShowWindowRestoreCommand);
-        _ = ShowWindow(windowHandle, ShowWindowShowCommand);
-        var signaled = PostMessage(windowHandle, ShowExistingMessage, IntPtr.Zero, IntPtr.Zero);
-        if (signaled && GetParent(windowHandle) == IntPtr.Zero)
+        if (showExisting)
+        {
+            // A pinned taskbar shortcut starts a second process. Restore the existing
+            // window immediately, then let its WPF hook repair the current mode/parent.
+            _ = ShowWindow(windowHandle, ShowWindowRestoreCommand);
+            _ = ShowWindow(windowHandle, ShowWindowShowCommand);
+        }
+
+        var signaled = PostMessage(windowHandle, message, IntPtr.Zero, IntPtr.Zero);
+        if (signaled && showExisting && GetParent(windowHandle) == IntPtr.Zero)
         {
             _ = SetForegroundWindow(windowHandle);
         }

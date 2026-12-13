@@ -24,8 +24,14 @@ public interface IWorkspaceStore
     Task<IReadOnlyList<RecentOpenedItem>> GetRecentlyOpenedItemsAsync(int maximumCount, CancellationToken cancellationToken = default);
     Task RecordRecentlyOpenedItemAsync(RecentOpenedItem item, CancellationToken cancellationToken = default);
     Task UpdateRecentlyOpenedDisplayNameAsync(Guid itemId, string displayName, CancellationToken cancellationToken = default);
+    Task RemoveRecentlyOpenedItemAsync(Guid itemId, CancellationToken cancellationToken = default);
     Task<int> GetNextItemOrderAsync(Guid categoryId, CancellationToken cancellationToken = default);
     Task InsertItemsAsync(IReadOnlyCollection<DesktopItem> items, CancellationToken cancellationToken = default);
+    Task CommitItemReplacementAsync(
+        DesktopItem? insertedItem,
+        IReadOnlyCollection<DesktopItem> updatedItems,
+        IReadOnlyCollection<Guid> removedReferenceIds,
+        CancellationToken cancellationToken = default);
     Task ReorderItemsAsync(Guid categoryId, IReadOnlyList<Guid> orderedItemIds, CancellationToken cancellationToken = default);
     Task UpdateItemAsync(DesktopItem item, CancellationToken cancellationToken = default);
     Task MoveItemsAsync(IReadOnlyCollection<Guid> itemIds, Guid targetCategoryId, CancellationToken cancellationToken = default);

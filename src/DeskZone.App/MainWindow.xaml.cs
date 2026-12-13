@@ -1,9 +1,11 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -19,6 +21,7 @@ using WpfSaveFileDialog = Microsoft.Win32.SaveFileDialog;
 using DeskZone.App.ViewModels;
 using DeskZone.Core.Models;
 using DeskZone.Core.Services;
+using DeskZone.Shell;
 using DeskZone.Storage;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
@@ -41,7 +44,8 @@ namespace DeskZone.App;
 public partial class MainWindow : Window
 {
     private static readonly HttpClient UpdateHttpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
-    private static readonly Uri UpdateManifestUri = new("http://106.55.34.191/deskzone/manifest.json");
+    private static readonly HttpClient UpdateDownloadClient = new() { Timeout = TimeSpan.FromMinutes(10) };
+    private static readonly Uri UpdateManifestUri = new("https://lumaforge.cn/deskzone/manifest.json");
     private UpdateManifest? _availableUpdate;
     private static readonly Guid PanelId = Guid.Parse("8577142a-f767-41df-b3a2-5b07410f9181");
     private const double StablePanelOpacity = 1.0;
@@ -144,6 +148,7 @@ public partial class MainWindow : Window
     private readonly HashSet<string> _pendingDeletedPaths = new(StringComparer.OrdinalIgnoreCase);
     private Forms.NotifyIcon? _trayIcon;
     private Forms.ContextMenuStrip? _trayMenu;
+    private Forms.ToolStripMenuItem? _trayUndoImportItem;
     private Drawing.Icon? _trayIconImage;
     private HwndSource? _windowSource;
     private SearchInputWindow? _searchInputWindow;
@@ -168,6 +173,19 @@ public partial class MainWindow : Window
     private bool _transparentMode = true;
     private bool _checkUpdatesOnStartup;
     private double _expandedHeight = 650;
+    private const double LogoTextGap = 8;
+    private const double MinimumTitleBarDragWidth = 8;
+    private const double TitleBarButtonGap = 6;
+    private const double SmartImportMinWidth = 40;
+    private const double SmartImportIconWidth = 14;
+    private const double SmartImportIconGap = 4;
+    private const double NewCategoryNaturalWidth = 52;
+    private const double NewCategoryCompactWidth = 40;
+    private const double NewCategoryMinWidth = 28;
+    private static readonly string[] SmartImportLabels = { "智能导入", "智能导", "智能", string.Empty };
+
+    private double _productNameTextWidth;
+    private double _smartImportNaturalWidth;
     private bool _applyingSettings;
     private bool _locked;
     private DesktopItemViewModel? _dragCandidate;
@@ -310,6 +328,11 @@ public partial class MainWindow : Window
             ShowFromTray();
             handled = true;
         }
+        else if (message == App.QuitExistingMessageId)
+        {
+            ExitFromTray();
+            handled = true;
+        }
         else if (message == WmLButtonDown && TryBeginTitleBarDragFromNativeMessage(lParam))
         {
             handled = true;
@@ -363,6 +386,14 @@ public partial class MainWindow : Window
 
             _trayMenu = new Forms.ContextMenuStrip();
             _trayMenu.Items.Add("打开 DeskZone", null, (_, _) => Dispatcher.BeginInvoke(ShowFromTray));
+            _trayUndoImportItem = new Forms.ToolStripMenuItem(
+                "撤销上次智能导入",
+                null,
+                (_, _) => Dispatcher.BeginInvoke(new Action(async () => await UndoLastSmartImportAsync(true))))
+            {
+                Enabled = false
+            };
+            _trayMenu.Items.Add(_trayUndoImportItem);
             _trayMenu.Items.Add(new Forms.ToolStripSeparator());
             _trayMenu.Items.Add("退出 DeskZone", null, (_, _) => Dispatcher.BeginInvoke(ExitFromTray));
 
@@ -374,6 +405,7 @@ public partial class MainWindow : Window
                 Visible = true
             };
             _trayIcon.DoubleClick += (_, _) => Dispatcher.BeginInvoke(ShowFromTray);
+            UpdateSmartImportUndoState();
         }
         catch
         {
@@ -417,6 +449,17 @@ public partial class MainWindow : Window
         Hide();
     }
 
+    public void RequestExitFromExternal()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(RequestExitFromExternal));
+            return;
+        }
+
+        ExitFromTray();
+    }
+
     private async void ExitFromTray()
     {
         if (_allowClose || _handlingWindowClose)
@@ -427,7 +470,10 @@ public partial class MainWindow : Window
         _allowClose = true;
         _layoutSaveTimer.Stop();
         _desktopHostTimer.Stop();
-        await SaveLayoutAsync();
+        // Do not let a slow database write hold the process open while the
+        // installer is waiting for the old instance to exit.
+        var saveTask = SaveLayoutAsync();
+        await Task.WhenAny(saveTask, Task.Delay(TimeSpan.FromSeconds(1.5)));
         Close();
     }
 
@@ -513,11 +559,160 @@ public partial class MainWindow : Window
         {
             _ = CheckUpdatesAsync(showProgress: false);
         }
+
+        UpdateTitleBarCompactMode();
     }
 
     private void Window_LayoutChanged(object? sender, EventArgs e)
     {
         ScheduleLayoutSave();
+        UpdateTitleBarCompactMode();
+    }
+
+    private void TitleBar_SizeChanged(object sender, SizeChangedEventArgs e) =>
+        UpdateTitleBarCompactMode();
+
+    /// <summary>
+    /// Fits the title bar into the available width: the wordmark is dropped
+    /// first, then the icon-only new-category button gives up its extra width,
+    /// and finally the import button shrinks while its label loses characters
+    /// one at a time. The logo image and a small drag strip always stay.
+    /// </summary>
+    private void UpdateTitleBarCompactMode()
+    {
+        if (TitleBar is null || ProductNameText is null || LogoImage is null ||
+            SmartImportButton is null || SmartImportIcon is null || SmartImportText is null ||
+            NewCategoryButton is null || RightControls is null)
+        {
+            return;
+        }
+
+        if (_productNameTextWidth <= 0)
+        {
+            // Measure the wordmark while it is still visible so a collapsed
+            // element can never leave us without a width to compare against.
+            ProductNameText.Visibility = Visibility.Visible;
+            ProductNameText.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            if (ProductNameText.DesiredSize.Width > 0)
+            {
+                _productNameTextWidth = ProductNameText.DesiredSize.Width;
+            }
+        }
+
+        if (TitleBar.ActualWidth <= 0 || _productNameTextWidth <= 0)
+        {
+            return;
+        }
+
+        if (_smartImportNaturalWidth <= 0)
+        {
+            var naturalChromeWidth = SmartImportButton.Padding.Left + SmartImportButton.Padding.Right +
+                                     SmartImportButton.BorderThickness.Left + SmartImportButton.BorderThickness.Right;
+            _smartImportNaturalWidth = Math.Max(
+                88,
+                MeasureSmartImportText("智能导入") + SmartImportIconWidth + SmartImportIconGap + naturalChromeWidth);
+        }
+
+        var rightControlsWidth = RightControls.ActualWidth +
+                                 RightControls.Margin.Left +
+                                 RightControls.Margin.Right;
+        var leftAreaWidth = TitleBar.ActualWidth - rightControlsWidth;
+
+        var requiredWithText = LogoPanel.Margin.Left + LogoPanel.Margin.Right +
+                               LogoImage.ActualWidth + LogoTextGap +
+                               _productNameTextWidth + MinimumTitleBarDragWidth +
+                               _smartImportNaturalWidth + SmartImportButton.Margin.Right +
+                               NewCategoryNaturalWidth + LeftButtonsPanel.Margin.Right;
+
+        var showText = leftAreaWidth >= requiredWithText;
+        ProductNameText.Visibility = showText ? Visibility.Visible : Visibility.Collapsed;
+        LogoImage.Margin = showText
+            ? new Thickness(0, 0, LogoTextGap, 0)
+            : new Thickness(0);
+
+        var logoWidth = LogoPanel.Margin.Left + LogoPanel.Margin.Right +
+                        LogoImage.ActualWidth + LogoImage.Margin.Right;
+        var availableForButtons = leftAreaWidth - logoWidth -
+                                  (showText ? _productNameTextWidth : 0) -
+                                  MinimumTitleBarDragWidth - LeftButtonsPanel.Margin.Right;
+
+        var canShowImport = availableForButtons >=
+                            TitleBarButtonGap + SmartImportMinWidth + NewCategoryMinWidth;
+        SmartImportButton.Visibility = canShowImport ? Visibility.Visible : Visibility.Collapsed;
+        if (!canShowImport)
+        {
+            NewCategoryButton.Width = Math.Clamp(availableForButtons, NewCategoryMinWidth, NewCategoryNaturalWidth);
+            return;
+        }
+
+        double importWidth;
+        double plusWidth;
+        if (availableForButtons >= _smartImportNaturalWidth + TitleBarButtonGap + NewCategoryNaturalWidth)
+        {
+            importWidth = _smartImportNaturalWidth;
+            plusWidth = NewCategoryNaturalWidth;
+        }
+        else if (availableForButtons >= TitleBarButtonGap + SmartImportMinWidth + NewCategoryCompactWidth)
+        {
+            // The icon-only button can lose its extra padding without losing
+            // any meaning, so it gives up width before the label does.
+            plusWidth = NewCategoryCompactWidth;
+            importWidth = Math.Clamp(availableForButtons - TitleBarButtonGap - plusWidth,
+                                     SmartImportMinWidth, _smartImportNaturalWidth);
+        }
+        else
+        {
+            // At the window minimum the plus narrows to an icon-sized button
+            // so the import button never disappears completely.
+            plusWidth = NewCategoryMinWidth;
+            importWidth = Math.Clamp(availableForButtons - TitleBarButtonGap - plusWidth,
+                                     SmartImportMinWidth, _smartImportNaturalWidth);
+        }
+
+        SmartImportButton.Width = importWidth;
+        NewCategoryButton.Width = plusWidth;
+
+        var chromeWidth = SmartImportButton.Padding.Left + SmartImportButton.Padding.Right +
+                          SmartImportButton.BorderThickness.Left + SmartImportButton.BorderThickness.Right;
+        var contentWidth = Math.Max(0, importWidth - chromeWidth);
+        var textWidthAvailable = Math.Max(0, contentWidth - SmartImportIconWidth - SmartImportIconGap);
+        var label = PickSmartImportLabel(textWidthAvailable);
+        if (label.Length == 0)
+        {
+            SmartImportText.Text = string.Empty;
+            SmartImportText.Visibility = Visibility.Collapsed;
+            SmartImportIcon.Margin = new Thickness(0);
+        }
+        else
+        {
+            SmartImportText.Text = label;
+            SmartImportText.Visibility = Visibility.Visible;
+            SmartImportIcon.Margin = new Thickness(0, 0, SmartImportIconGap, 0);
+        }
+    }
+
+    private string PickSmartImportLabel(double contentWidth)
+    {
+        foreach (var label in SmartImportLabels)
+        {
+            if (MeasureSmartImportText(label) <= contentWidth + 0.5)
+            {
+                return label;
+            }
+        }
+
+        return SmartImportLabels[^1];
+    }
+
+    private double MeasureSmartImportText(string text)
+    {
+        var typeface = new Typeface(SmartImportText.FontFamily, SmartImportText.FontStyle,
+                                    SmartImportText.FontWeight, SmartImportText.FontStretch);
+        var formatted = new FormattedText(text, CultureInfo.CurrentUICulture,
+                                          System.Windows.FlowDirection.LeftToRight, typeface,
+                                          SmartImportText.FontSize, System.Windows.Media.Brushes.Black,
+                                          VisualTreeHelper.GetDpi(this).PixelsPerDip);
+        return formatted.WidthIncludingTrailingWhitespace;
     }
 
     private async void Window_Closing(object? sender, CancelEventArgs e)
@@ -730,19 +925,17 @@ public partial class MainWindow : Window
     {
         try
         {
-            var result = await _viewModel.SmartImportFromDesktopAsync();
-            if (result is null)
+            if (!SmartImportDialog.ShowConfirm(this))
             {
-                MessageBox.Show(
-                    this,
-                    "当前还没有自定义分类。请先点击“＋”新建分类，再使用智能导入。",
-                    "智能导入",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
                 return;
             }
 
-            ShowSmartImportResult(result);
+            var result = await _viewModel.SmartImportFromDesktopAsync(ResolveSmartImportConflict);
+            UpdateSmartImportUndoState();
+            if (ShowSmartImportResult(result))
+            {
+                await UndoLastSmartImportAsync(true);
+            }
         }
         catch (Exception ex)
         {
@@ -750,39 +943,77 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ShowSmartImportResult(SmartImportResult result)
+    private DuplicateNameDecision ResolveSmartImportConflict(DuplicateNameConflict conflict)
     {
-        var builder = new StringBuilder();
-        builder.AppendLine($"桌面共找到 {result.CandidateCount} 个可导入项目。");
-
-        if (result.MovedCount > 0)
-        {
-            builder.AppendLine($"已按名称智能剪切到以下分类（共 {result.MovedCount} 个）：");
-            foreach (var assignment in result.Assignments)
-            {
-                builder.AppendLine($"　· {assignment.CategoryName}：{assignment.Paths.Count} 个");
-            }
-        }
-
-        if (result.FailedCount > 0)
-        {
-            builder.AppendLine($"{result.FailedCount} 个项目移动失败，仍保留在桌面。");
-        }
-
-        if (result.UnmatchedPaths.Count > 0)
-        {
-            builder.AppendLine($"{result.UnmatchedPaths.Count} 个项目没有匹配到分类，已保留在桌面：");
-            builder.AppendLine("　" + string.Join(
-                "、",
-                result.UnmatchedPaths.Select(path => Path.GetFileName(Path.TrimEndingDirectorySeparator(path)))));
-        }
-
-        MessageBox.Show(
+        return SmartImportDialog.ShowConflict(
             this,
-            builder.ToString().TrimEnd(),
-            "智能导入结果",
-            MessageBoxButton.OK,
-            MessageBoxImage.Information);
+            conflict,
+            Path.Combine(_backend.Paths.ManagedStorageDirectory, "覆盖备份"));
+    }
+
+    private bool ShowSmartImportResult(SmartImportResult result)
+    {
+        return SmartImportDialog.ShowResult(this, result, _viewModel.CanUndoSmartImport);
+    }
+
+    private async Task UndoLastSmartImportAsync(bool showResult)
+    {
+        if (!_viewModel.CanUndoSmartImport)
+        {
+            if (showResult)
+            {
+                MessageBox.Show(this, "没有可撤销的智能导入。", "撤销智能导入",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+
+            return;
+        }
+
+        try
+        {
+            var result = await _viewModel.UndoLastSmartImportAsync();
+            UpdateSmartImportUndoState();
+            if (!showResult)
+            {
+                return;
+            }
+
+            SmartImportDialog.ShowUndoResult(this, result);
+        }
+        catch (Exception ex)
+        {
+            ShowError("撤销智能导入失败", ex);
+        }
+    }
+
+    private void UpdateSmartImportUndoState()
+    {
+        if (_trayUndoImportItem is not null)
+        {
+            _trayUndoImportItem.Enabled = _viewModel.CanUndoSmartImport;
+        }
+    }
+
+    private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Z || Keyboard.Modifiers != ModifierKeys.Control)
+        {
+            return;
+        }
+
+        if (Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase ||
+            Keyboard.FocusedElement is PasswordBox)
+        {
+            return;
+        }
+
+        if (!_viewModel.CanUndoSmartImport)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        await UndoLastSmartImportAsync(true);
     }
 
     private async void CustomMode_Click(object sender, RoutedEventArgs e) =>
@@ -1553,6 +1784,27 @@ public partial class MainWindow : Window
 
     private async Task DeleteSelectedItemAsync(DesktopItemViewModel item)
     {
+        if (_viewModel.IsSmartMode)
+        {
+            _viewModel.ShowStatus("智能分组视图只用于查看，请切回普通视图后再删除项目。");
+            return;
+        }
+
+        if (item.IsRecentItem)
+        {
+            try
+            {
+                await _viewModel.RemoveRecentItemAsync(item);
+                SetSelectedItem(null);
+            }
+            catch (Exception ex)
+            {
+                ShowError("移除最近打开记录失败", ex);
+            }
+
+            return;
+        }
+
         var itemPath = item.Path;
         try
         {
@@ -2203,42 +2455,48 @@ public partial class MainWindow : Window
         var preserveOriginals = false;
         var movedIds = new List<Guid>();
         var categoryId = category.Id;
-        foreach (var path in uniquePaths)
+        var replacementPaths = replacements.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        // Replacements need the existing card, so they still run one by one.
+        foreach (var path in uniquePaths.Where(replacementPaths.Contains))
         {
-            // Move and replacement reload the view model, so never retain a
-            // category instance from a previous iteration.
+            // Replacement reloads the view model, so never retain a category
+            // instance from a previous iteration.
             category = _viewModel.Categories.First(item => item.Id == categoryId);
-            if (replacements.TryGetValue(path, out var existingItemId))
+            var existingItemId = replacements[path];
+            var existingItem = category.Items.FirstOrDefault(item => item.Id == existingItemId);
+            if (existingItem is null)
             {
-                var existingItem = category.Items.FirstOrDefault(item => item.Id == existingItemId);
-                if (existingItem is null)
-                {
-                    preserveOriginals = true;
-                    continue;
-                }
-
-                if (!await _viewModel.ReplaceProgramShortcutAsync(category, existingItem, path))
-                {
-                    preserveOriginals = true;
-                }
-
+                preserveOriginals = true;
                 continue;
             }
 
-            var result = await _viewModel.MovePathsIntoCategoryAsync(category, new[] { path });
+            if (!await _viewModel.ReplaceProgramShortcutAsync(category, existingItem, path))
+            {
+                preserveOriginals = true;
+            }
+        }
+
+        var newPaths = uniquePaths.Where(path => !replacementPaths.Contains(path)).ToArray();
+        if (newPaths.Length > 0)
+        {
+            category = _viewModel.Categories.First(item => item.Id == categoryId);
+            var result = await _viewModel.MovePathsIntoCategoryAsync(category, newPaths);
             if (result.Failures.Count > 0)
             {
                 preserveOriginals = true;
             }
-            else if (result.Moved > 0 && insertionFollowers is not null)
+
+            if (insertionFollowers is not null && result.Moved > 0)
             {
                 var currentCategory = _viewModel.Categories.First(item => item.Id == categoryId);
-                var movedItem = currentCategory.Items.FirstOrDefault(item =>
-                    string.Equals(item.Model.OriginalPath, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase));
-                if (movedItem is not null)
-                {
-                    movedIds.Add(movedItem.Id);
-                }
+                var movedPaths = newPaths
+                    .Select(Path.GetFullPath)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                movedIds.AddRange(currentCategory.Items
+                    .Where(item => item.Model.OriginalPath is not null &&
+                                   movedPaths.Contains(Path.GetFullPath(item.Model.OriginalPath)))
+                    .Select(item => item.Id));
             }
         }
 
@@ -2692,7 +2950,7 @@ public partial class MainWindow : Window
             WorkspaceBody.Visibility = Visibility.Collapsed;
             MinHeight = 56;
             Height = 56;
-            MinimizeButton.Content = "\uE70E";
+            MinimizeIconPath.Data = (Geometry)FindResource("IconRestore");
             MinimizeButton.ToolTip = "展开组件";
             SetResizeHandlesEnabled(false);
         }
@@ -2705,7 +2963,7 @@ public partial class MainWindow : Window
                 Height = Math.Max(MinHeight, _expandedHeight);
             }
 
-            MinimizeButton.Content = "\uE921";
+            MinimizeIconPath.Data = (Geometry)FindResource("IconMinimize");
             MinimizeButton.ToolTip = "折叠为标题栏";
             SetResizeHandlesEnabled(!_locked);
         }
@@ -2721,7 +2979,7 @@ public partial class MainWindow : Window
         ApplyAppearance(_transparentMode);
         SettingsOverlay.Visibility = Visibility.Visible;
         SyncSettingsControls();
-        AboutVersionText.Text = $"桌序 DeskZone {GetCurrentVersion()}";
+        AboutVersionText.Text = $"版本 {GetCurrentVersion()}";
         if (!CheckUpdatesButton.IsEnabled)
         {
             UpdateStatusText.Text = "正在检查…";
@@ -2744,6 +3002,21 @@ public partial class MainWindow : Window
 
     private void SettingsClose_Click(object sender, RoutedEventArgs e) =>
         SettingsOverlay.Visibility = Visibility.Collapsed;
+
+    private void AboutGitHub_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://github.com/Ronnie-Jiao/DeskZone")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            // Opening the browser is best-effort; the About card stays usable.
+        }
+    }
 
     private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
     {
@@ -2805,28 +3078,89 @@ public partial class MainWindow : Window
         }
     }
 
-    private void DownloadUpdate_Click(object sender, RoutedEventArgs e)
+    private async void DownloadUpdate_Click(object sender, RoutedEventArgs e)
     {
         if (_availableUpdate is null)
         {
             return;
         }
 
+        var manifest = _availableUpdate;
+        DownloadUpdateButton.IsEnabled = false;
+        UpdateStatusText.Visibility = Visibility.Visible;
+        UpdateStatusText.Text = "正在下载更新…";
         try
         {
-            Process.Start(new ProcessStartInfo(_availableUpdate.DownloadUrl) { UseShellExecute = true });
+            var updateDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DeskZone",
+                "updates");
+            Directory.CreateDirectory(updateDirectory);
+            var safeVersion = string.Concat(manifest.Version.Where(char.IsLetterOrDigit).Take(32));
+            var installerPath = Path.Combine(updateDirectory, $"DeskZone-Setup-{safeVersion}.exe");
+            var partialPath = installerPath + ".download";
+
+            using (var response = await UpdateDownloadClient.GetAsync(manifest.DownloadUrl, HttpCompletionOption.ResponseHeadersRead))
+            {
+                response.EnsureSuccessStatusCode();
+                await using var source = await response.Content.ReadAsStreamAsync();
+                await using var destination = new FileStream(
+                    partialPath,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 81920,
+                    useAsync: true);
+                await source.CopyToAsync(destination);
+            }
+
+            string actualHash;
+            await using (var installer = File.OpenRead(partialPath))
+            {
+                var hash = await SHA256.HashDataAsync(installer);
+                actualHash = Convert.ToHexString(hash);
+            }
+
+            if (!string.Equals(actualHash, manifest.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                TryDeleteFile(partialPath);
+                throw new InvalidDataException("更新安装包校验失败，已删除下载文件。请稍后重试。");
+            }
+
+            File.Move(partialPath, installerPath, overwrite: true);
+            UpdateStatusText.Text = "安装包校验通过，正在启动安装程序…";
+            Process.Start(new ProcessStartInfo(installerPath) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
-            UpdateStatusText.Visibility = Visibility.Visible;
-            UpdateStatusText.Text = $"打开下载入口失败：{ex.Message}";
+            UpdateStatusText.Text = $"下载更新失败：{ex.Message}";
+            AppLog.Error("下载更新失败", ex);
+        }
+        finally
+        {
+            DownloadUpdateButton.IsEnabled = true;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // The next download overwrites the partial file.
         }
     }
 
     private static string GetCurrentVersion() =>
         Assembly.GetEntryAssembly()?.GetName().Version is { } version
             ? $"{version.Major}.{version.Minor}.{Math.Max(version.Build, 0)}"
-            : "1.1.0";
+            : "1.2.1";
 
     private sealed class UpdateManifest
     {
@@ -2981,11 +3315,11 @@ public partial class MainWindow : Window
     {
         var dialog = new WpfSaveFileDialog
         {
-            Title = "备份 DeskZone 数据",
+            Title = "备份分类与设置",
             Filter = "DeskZone 数据文件 (*.deskzone.zip)|*.deskzone.zip|ZIP 文件 (*.zip)|*.zip",
             DefaultExt = ".deskzone.zip",
             AddExtension = true,
-            FileName = $"DeskZone-数据-{DateTime.Now:yyyyMMdd-HHmmss}.deskzone.zip",
+            FileName = $"DeskZone-分类与设置-{DateTime.Now:yyyyMMdd-HHmmss}.deskzone.zip",
             OverwritePrompt = true
         };
 
@@ -2999,7 +3333,7 @@ public partial class MainWindow : Window
             await _backend.DataTransfer.ExportAsync(dialog.FileName);
             MessageBox.Show(
                 this,
-                "数据备份已完成。",
+                "分类、最近打开记录和应用设置已备份。\n\n真实文件不在备份包内；它们仍保留在原位置或 DeskZone 收纳目录中。",
                 "备份完成",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
@@ -3185,7 +3519,7 @@ public partial class MainWindow : Window
     private void ApplyLockedState(bool locked, bool scheduleSave = true)
     {
         _locked = locked;
-        LockButton.Content = locked ? "\uE72E" : "\uE785";
+        LockIconPath.Data = (Geometry)FindResource(locked ? "IconLockOpen" : "IconLockClosed");
         LockButton.ToolTip = locked ? "解锁位置" : "锁定位置";
         ApplyResizeMode();
 
@@ -3539,6 +3873,11 @@ public partial class MainWindow : Window
 
     private static void ShowError(string title, Exception ex)
     {
-        MessageBox.Show(ex.Message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+        AppLog.Error(title, ex);
+        MessageBox.Show(
+            $"{ex.Message}\n\n详细信息已记录到：{AppLog.DirectoryPath}",
+            title,
+            MessageBoxButton.OK,
+            MessageBoxImage.Warning);
     }
 }

@@ -48,6 +48,8 @@ if ([string]::IsNullOrWhiteSpace($CompilerPath) -or -not (Test-Path -LiteralPath
 }
 $CompilerPath = [IO.Path]::GetFullPath($CompilerPath)
 $definitionPath = Join-Path $installerRoot 'DeskZone.iss'
+$languageFile = Join-Path $installerRoot 'Languages\ChineseSimplified.isl'
+$smallImageFile = Join-Path $installerRoot 'assets\DeskZoneLogoCompact.png'
 $iconAsset = Join-Path $repoRoot 'src\DeskZone.App\Assets\DeskZoneLogo.ico'
 $packageSources = @{
     'Install-DeskZone.ps1' = (Join-Path $installerRoot 'Install-DeskZone.ps1')
@@ -56,8 +58,9 @@ $packageSources = @{
     'DeskZoneLogo.ico' = $iconAsset
     'DeskZoneLogoCompact.png' = (Join-Path $installerRoot 'assets\DeskZoneLogoCompact.png')
     'InstallerFolderIcon.png' = (Join-Path $installerRoot 'assets\InstallerFolderIcon.png')
+    'InstallerBackground.png' = (Join-Path $installerRoot 'assets\InstallerBackground.png')
 }
-foreach ($path in @($definitionPath) + @($packageSources.Values)) {
+foreach ($path in @($definitionPath, $languageFile, $smallImageFile) + @($packageSources.Values)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "找不到安装包源文件：$path"
     }
@@ -99,6 +102,8 @@ $compilerArguments = @(
     "/DPublishSource=$OutputPath",
     "/DInstallerSource=$stagePath",
     "/DIconFile=$iconAsset",
+    "/DLanguageFile=$languageFile",
+    "/DSmallImageFile=$smallImageFile",
     "/O$installerDirectory",
     "/F$([IO.Path]::GetFileNameWithoutExtension($InstallerPath))",
     $definitionPath

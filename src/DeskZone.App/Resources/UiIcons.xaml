@@ -1,0 +1,30 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Style x:Key="UiLineIcon" TargetType="Path">
+        <Setter Property="StrokeThickness" Value="1.6" />
+        <Setter Property="StrokeStartLineCap" Value="Round" />
+        <Setter Property="StrokeEndLineCap" Value="Round" />
+        <Setter Property="StrokeLineJoin" Value="Round" />
+        <Setter Property="Fill" Value="Transparent" />
+        <Setter Property="SnapsToDevicePixels" Value="True" />
+    </Style>
+
+    <Geometry x:Key="IconClose">M 4,4 L 12,12 M 12,4 L 4,12</Geometry>
+    <Geometry x:Key="IconMinimize">M 3,8 L 13,8</Geometry>
+    <Geometry x:Key="IconRestore">M 4,10 L 8,6 L 12,10</Geometry>
+    <Geometry x:Key="IconPlus">M 8,3 L 8,13 M 3,8 L 13,8</Geometry>
+    <Geometry x:Key="IconChevronRight">M 6,4 L 10,8 L 6,12</Geometry>
+    <Geometry x:Key="IconGear">M 6.43,3.68 L 6.67,1.74 A 6.4,6.4 0 0 1 9.33,1.74 L 9.57,3.68 A 4.6,4.6 0 0 1 10.96,4.48 L 12.76,3.72 A 6.4,6.4 0 0 1 14.09,6.02 L 12.53,7.20 A 4.6,4.6 0 0 1 12.53,8.80 L 14.09,9.98 A 6.4,6.4 0 0 1 12.76,12.28 L 10.96,11.52 A 4.6,4.6 0 0 1 9.57,12.32 L 9.33,14.26 A 6.4,6.4 0 0 1 6.67,14.26 L 6.43,12.32 A 4.6,4.6 0 0 1 5.04,11.52 L 3.24,12.28 A 6.4,6.4 0 0 1 1.91,9.98 L 3.47,8.80 A 4.6,4.6 0 0 1 3.47,7.20 L 1.91,6.02 A 6.4,6.4 0 0 1 3.24,3.72 L 5.04,4.48 A 4.6,4.6 0 0 1 6.43,3.68 Z M 5.7,8 A 2.3,2.3 0 1 1 10.3,8 A 2.3,2.3 0 1 1 5.7,8 Z</Geometry>
+    <Geometry x:Key="IconLockClosed">M 5.4,7 L 5.4,5.1 A 2.6,2.6 0 0 1 10.6,5.1 L 10.6,7 M 4.6,7 L 11.4,7 A 1.6,1.6 0 0 1 13,8.6 L 13,12 A 1.6,1.6 0 0 1 11.4,13.6 L 4.6,13.6 A 1.6,1.6 0 0 1 3,12 L 3,8.6 A 1.6,1.6 0 0 1 4.6,7 Z</Geometry>
+    <Geometry x:Key="IconLockOpen">M 5.4,7 L 5.4,5.1 A 2.6,2.6 0 0 1 10.44,4.21 M 4.6,7 L 11.4,7 A 1.6,1.6 0 0 1 13,8.6 L 13,12 A 1.6,1.6 0 0 1 11.4,13.6 L 4.6,13.6 A 1.6,1.6 0 0 1 3,12 L 3,8.6 A 1.6,1.6 0 0 1 4.6,7 Z</Geometry>
+    <Geometry x:Key="IconSparkle">M 8,1.7 Q 8.8,7.2 14.3,8 Q 8.8,8.8 8,14.3 Q 7.2,8.8 1.7,8 Q 7.2,7.2 8,1.7 Z</Geometry>
+    <Geometry x:Key="IconImport">M 8,2.2 L 8,9.4 M 4.6,6.2 L 8,9.4 L 11.4,6.2 M 3,12.4 L 13,12.4</Geometry>
+    <Geometry x:Key="IconFolder">M 2,5 A 1.5,1.5 0 0 1 3.5,3.5 L 6.2,3.5 L 7.8,5.2 L 12.5,5.2 A 1.5,1.5 0 0 1 14,6.7 L 14,12 A 1.5,1.5 0 0 1 12.5,13.5 L 3.5,13.5 A 1.5,1.5 0 0 1 2,12 Z</Geometry>
+    <Geometry x:Key="IconUndo">M 6,3.5 L 3,6.5 L 6,9.5 M 3,6.5 L 9.5,6.5 A 4,4 0 1 1 9.5,14.5</Geometry>
+    <Geometry x:Key="IconAlert">M 8,3 L 8,9.5 M 8,12.6 L 8,12.7</Geometry>
+    <Geometry x:Key="IconQr">M 2.2,2.2 L 6.4,2.2 L 6.4,6.4 L 2.2,6.4 Z M 9.6,2.2 L 13.8,2.2 L 13.8,6.4 L 9.6,6.4 Z M 2.2,9.6 L 6.4,9.6 L 6.4,13.8 L 2.2,13.8 Z M 9.6,9.6 L 11.4,9.6 L 11.4,11.4 L 9.6,11.4 Z M 12,12 L 13.8,12 L 13.8,13.8 L 12,13.8 Z</Geometry>
+    <!-- GitHub mark (24×24, filled), simple-icons path -->
+    <Geometry x:Key="IconGitHub">M 12,0.297 C 5.37,0.297 0,5.67 0,12.297 C 0,17.6 3.438,22.097 8.205,23.682 C 8.805,23.795 9.025,23.424 9.025,23.105 C 9.025,22.82 9.015,22.065 9.01,21.065 C 5.672,21.789 4.968,19.455 4.968,19.455 C 4.422,18.07 3.633,17.7 3.633,17.7 C 2.546,16.956 3.717,16.971 3.717,16.971 C 4.922,17.055 5.555,18.207 5.555,18.207 C 6.625,20.042 8.364,19.512 9.05,19.205 C 9.158,18.429 9.467,17.9 9.81,17.6 C 7.145,17.3 4.344,16.268 4.344,11.67 C 4.344,10.36 4.809,9.29 5.579,8.45 C 5.444,8.147 5.039,6.927 5.684,5.274 C 5.684,5.274 6.689,4.952 8.984,6.504 C 9.944,6.237 10.964,6.105 11.984,6.099 C 13.004,6.105 14.024,6.237 14.984,6.504 C 17.264,4.952 18.269,5.274 18.269,5.274 C 18.914,6.927 18.509,8.147 18.389,8.45 C 19.154,9.29 19.619,10.36 19.619,11.67 C 19.619,16.28 16.814,17.295 14.144,17.59 C 14.564,17.95 14.954,18.686 14.954,19.81 C 14.954,21.416 14.939,22.706 14.939,23.096 C 14.939,23.411 15.149,23.786 15.764,23.666 C 20.565,22.092 24,17.592 24,12.297 C 24,5.67 18.627,0.297 12,0.297 Z</Geometry>
+
+</ResourceDictionary>

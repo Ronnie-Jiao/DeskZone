@@ -266,6 +266,15 @@ public sealed class SqliteWorkspaceStore : IWorkspaceStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    public async Task RemoveRecentlyOpenedItemAsync(Guid itemId, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await _connections.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM recently_opened_items WHERE item_id = $itemId;";
+        command.Parameters.AddWithValue("$itemId", itemId.ToString("D"));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     public async Task<int> GetNextItemOrderAsync(Guid categoryId, CancellationToken cancellationToken = default)
     {
         await using var connection = await _connections.OpenAsync(cancellationToken);
@@ -302,6 +311,87 @@ public sealed class SqliteWorkspaceStore : IWorkspaceStore
         catch
         {
             await transaction.RollbackAsync(cancellationToken);
+            throw;
+        }
+    }
+
+    public async Task CommitItemReplacementAsync(
+        DesktopItem? insertedItem,
+        IReadOnlyCollection<DesktopItem> updatedItems,
+        IReadOnlyCollection<Guid> removedReferenceIds,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = await _connections.OpenAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            foreach (var itemId in removedReferenceIds.Distinct())
+            {
+                await using var remove = connection.CreateCommand();
+                remove.Transaction = transaction;
+                remove.CommandText = "DELETE FROM items WHERE id = $id AND item_mode = 'Reference';";
+                remove.Parameters.AddWithValue("$id", itemId.ToString("D"));
+                if (await remove.ExecuteNonQueryAsync(cancellationToken) != 1)
+                {
+                    throw new DeskZoneValidationException("覆盖失败：原文件引用已发生变化。");
+                }
+
+                await using var removeRecent = connection.CreateCommand();
+                removeRecent.Transaction = transaction;
+                removeRecent.CommandText = "DELETE FROM recently_opened_items WHERE item_id = $id;";
+                removeRecent.Parameters.AddWithValue("$id", itemId.ToString("D"));
+                await removeRecent.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            foreach (var item in updatedItems)
+            {
+                await using var update = connection.CreateCommand();
+                update.Transaction = transaction;
+                update.CommandText = """
+                    UPDATE items
+                    SET category_id = $categoryId, item_mode = $itemMode,
+                        original_path = $originalPath, managed_path = $managedPath,
+                        display_name = $displayName, item_type = $itemType,
+                        custom_order = $customOrder, is_missing = $isMissing, updated_at = $updatedAt
+                    WHERE id = $id;
+                    """;
+                AddItemParameters(update, item);
+                if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
+                {
+                    throw new DeskZoneValidationException("覆盖失败：已有文件入口已发生变化。");
+                }
+
+                await using var recent = connection.CreateCommand();
+                recent.Transaction = transaction;
+                recent.CommandText = """
+                    UPDATE recently_opened_items
+                    SET item_path = $path, display_name = $displayName, item_type = $itemType
+                    WHERE item_id = $id;
+                    """;
+                recent.Parameters.AddWithValue("$path", item.ActivePath);
+                recent.Parameters.AddWithValue("$displayName", item.DisplayName);
+                recent.Parameters.AddWithValue("$itemType", item.ItemType.ToString());
+                recent.Parameters.AddWithValue("$id", item.Id.ToString("D"));
+                await recent.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            if (insertedItem is not null)
+            {
+                await using var insert = connection.CreateCommand();
+                insert.Transaction = transaction;
+                insert.CommandText = """
+                    INSERT INTO items(id, category_id, item_mode, original_path, managed_path, display_name, item_type, custom_order, is_missing, created_at, updated_at)
+                    VALUES ($id, $categoryId, $itemMode, $originalPath, $managedPath, $displayName, $itemType, $customOrder, $isMissing, $createdAt, $updatedAt);
+                    """;
+                AddItemParameters(insert, insertedItem);
+                await insert.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
             throw;
         }
     }
@@ -369,24 +459,52 @@ public sealed class SqliteWorkspaceStore : IWorkspaceStore
     public async Task UpdateItemAsync(DesktopItem item, CancellationToken cancellationToken = default)
     {
         await using var connection = await _connections.OpenAsync(cancellationToken);
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            UPDATE items
-            SET category_id = $categoryId,
-                item_mode = $itemMode,
-                original_path = $originalPath,
-                managed_path = $managedPath,
-                display_name = $displayName,
-                item_type = $itemType,
-                custom_order = $customOrder,
-                is_missing = $isMissing,
-                updated_at = $updatedAt
-            WHERE id = $id;
-            """;
-        AddItemParameters(command, item);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        try
         {
-            throw new DeskZoneValidationException("更新文件入口失败：目标入口不存在。");
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE items
+                SET category_id = $categoryId,
+                    item_mode = $itemMode,
+                    original_path = $originalPath,
+                    managed_path = $managedPath,
+                    display_name = $displayName,
+                    item_type = $itemType,
+                    custom_order = $customOrder,
+                    is_missing = $isMissing,
+                    updated_at = $updatedAt
+                WHERE id = $id;
+                """;
+            AddItemParameters(command, item);
+            if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                throw new DeskZoneValidationException("更新文件入口失败：目标入口不存在。");
+            }
+
+            // A reference can become managed while it is also present in the
+            // recently-opened list. Keep that cached path in sync so the
+            // history entry does not immediately turn into a missing item.
+            await using var recent = connection.CreateCommand();
+            recent.Transaction = transaction;
+            recent.CommandText = """
+                UPDATE recently_opened_items
+                SET item_path = $path, display_name = $displayName, item_type = $itemType
+                WHERE item_id = $id;
+                """;
+            recent.Parameters.AddWithValue("$path", item.ActivePath);
+            recent.Parameters.AddWithValue("$displayName", item.DisplayName);
+            recent.Parameters.AddWithValue("$itemType", item.ItemType.ToString());
+            recent.Parameters.AddWithValue("$id", item.Id.ToString("D"));
+            await recent.ExecuteNonQueryAsync(cancellationToken);
+
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+            throw;
         }
     }
 

@@ -19,6 +19,8 @@ internal static class WindowsShellContextMenuService
     private const uint TrackPopupMenuReturnCommand = 0x0100;
     private const uint InvokeCommandUnicode = 0x00004000; // CMIC_MASK_UNICODE
     private const uint InvokeCommandPoint = 0x20000000; // CMIC_MASK_PTINVOKE
+    private const uint GetCommandStringVerbWide = 0x00000004; // GCS_VERBW
+    private const uint MenuByCommand = 0x00000000; // MF_BYCOMMAND
     private const int ShowNormal = 1;
     private const uint WindowStylePopup = 0x80000000;
     private const uint WindowExStyleToolWindow = 0x00000080;
@@ -146,6 +148,11 @@ internal static class WindowsShellContextMenuService
                 return false;
             }
 
+            // Renaming a managed item makes its old path disappear; the
+            // workspace monitor would then treat it as deleted. DeskZone has
+            // its own rename action, so hide the Shell's Rename verb.
+            RemoveRenameCommand(contextMenu, menuHandle, (uint)queryResult);
+
             _ = ShowWindow(menuOwnerHandle, ShowWindowCommand);
             _ = SetForegroundWindow(menuOwnerHandle);
             var selectedCommand = TrackPopupMenuEx(
@@ -209,6 +216,42 @@ internal static class WindowsShellContextMenuService
         }
     }
 
+    private static void RemoveRenameCommand(
+        IContextMenu contextMenu,
+        IntPtr menuHandle,
+        uint commandCount)
+    {
+        var buffer = Marshal.AllocHGlobal(260 * sizeof(char));
+        try
+        {
+            for (var offset = 0u; offset < commandCount; offset++)
+            {
+                var commandId = ContextMenuFirstCommand + offset;
+                var result = contextMenu.GetCommandString(
+                    (nint)offset,
+                    GetCommandStringVerbWide,
+                    IntPtr.Zero,
+                    buffer,
+                    260);
+                if (result < 0)
+                {
+                    continue;
+                }
+
+                var verb = Marshal.PtrToStringUni(buffer);
+                if (string.Equals(verb, "rename", StringComparison.OrdinalIgnoreCase))
+                {
+                    _ = DeleteMenu(menuHandle, commandId, MenuByCommand);
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
     private static IntPtr CreatePopupOwner(int screenX, int screenY) =>
         CreateWindowEx(
             WindowExStyleToolWindow,
@@ -245,6 +288,10 @@ internal static class WindowsShellContextMenuService
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyMenu(IntPtr menuHandle);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteMenu(IntPtr menuHandle, uint position, uint flags);
 
     [DllImport("user32.dll")]
     private static extern uint TrackPopupMenuEx(

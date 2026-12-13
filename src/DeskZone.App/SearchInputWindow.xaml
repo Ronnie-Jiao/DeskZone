@@ -34,15 +34,19 @@
                     Background="Transparent"
                     BorderThickness="0"
                     Foreground="{Binding Foreground, ElementName=SearchInputBox}"
-                    FontFamily="Segoe UI"
-                    FontSize="18"
                     Focusable="False"
                     Cursor="Hand"
                     Visibility="{Binding HasSearchText, Converter={StaticResource BoolToVisibility}}"
                     ToolTip="清空搜索"
                     AutomationProperties.Name="清空搜索"
-                    Click="SearchClearButton_Click"
-                    Content="×" />
+                    Click="SearchClearButton_Click">
+                <Canvas Width="14" Height="14">
+                    <Path Style="{StaticResource UiLineIcon}"
+                          Data="{StaticResource IconClose}"
+                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                          StrokeThickness="1.7" />
+                </Canvas>
+            </Button>
         </Grid>
     </Border>
 </Window>

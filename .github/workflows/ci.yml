@@ -18,3 +18,5 @@ jobs:
         run: dotnet restore DeskZone.sln
       - name: Build
         run: dotnet build DeskZone.sln -c Release --no-restore
+      - name: Smoke tests
+        run: dotnet run --project tests/DeskZone.App.Smoke/DeskZone.App.Smoke.csproj -c Release -p:OutputPath=obj/ci-smoke/ -- --shortcut-cleanup-only

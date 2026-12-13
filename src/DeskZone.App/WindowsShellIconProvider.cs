@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -10,6 +11,7 @@ namespace DeskZone.App;
 internal static class WindowsShellIconProvider
 {
     private const int ShellIconSize = 96;
+    private const int CacheLimit = 512;
 
     private const uint SiigbfBiggerSizeOk = 0x00000001;
     private const uint SiigbfIconOnly = 0x00000004;
@@ -18,15 +20,60 @@ internal static class WindowsShellIconProvider
     private const uint ShgfiIcon = 0x000000100;
     private const uint ShgfiLargeIcon = 0x000000000;
 
+    private sealed record CacheEntry(DateTime LastWriteUtc, long Length, ImageSource? Image);
+
+    private static readonly ConcurrentDictionary<string, CacheEntry> Cache =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public static ImageSource? GetIcon(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) ||
-            (!File.Exists(path) && !Directory.Exists(path)))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return null;
         }
 
-        return TryGetShellItemIcon(path) ?? TryGetSystemIcon(path);
+        string fullPath;
+        DateTime lastWriteUtc;
+        long length;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+            if (Directory.Exists(fullPath))
+            {
+                lastWriteUtc = Directory.GetLastWriteTimeUtc(fullPath);
+                length = 0;
+            }
+            else if (File.Exists(fullPath))
+            {
+                var file = new FileInfo(fullPath);
+                lastWriteUtc = file.LastWriteTimeUtc;
+                length = file.Length;
+            }
+            else
+            {
+                return null;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+
+        if (Cache.TryGetValue(fullPath, out var cached) &&
+            cached.LastWriteUtc == lastWriteUtc &&
+            cached.Length == length)
+        {
+            return cached.Image;
+        }
+
+        var image = TryGetShellItemIcon(fullPath) ?? TryGetSystemIcon(fullPath);
+        if (Cache.Count >= CacheLimit)
+        {
+            Cache.Clear();
+        }
+
+        Cache[fullPath] = new CacheEntry(lastWriteUtc, length, image);
+        return image;
     }
 
     private static ImageSource? TryGetShellItemIcon(string path)

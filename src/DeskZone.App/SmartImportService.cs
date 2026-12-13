@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text;
+using DeskZone.Core.Models;
 
 namespace DeskZone.App;
 
@@ -16,12 +17,16 @@ public sealed record SmartImportPlan(
     int CandidateCount);
 
 /// <summary>智能导入的执行结果，供界面展示。</summary>
+public sealed record SmartImportCategoryResult(string CategoryName, int MovedCount);
+
 public sealed record SmartImportResult(
     int CandidateCount,
     int MovedCount,
-    int FailedCount,
-    IReadOnlyList<SmartImportAssignment> Assignments,
-    IReadOnlyList<string> UnmatchedPaths);
+    int SkippedCount,
+    IReadOnlyList<SmartImportCategoryResult> Categories,
+    IReadOnlyList<AddReferenceFailure> Failures,
+    int UndoableMoved = 0,
+    int NonUndoableMoved = 0);
 
 /// <summary>
 /// 智能导入：把桌面上的文件/文件夹/快捷方式按“文件名称 + 类型特征”匹配到用户自定义的分类名上。
@@ -78,7 +83,7 @@ internal static class SmartImportService
             .ToArray();
     }
 
-    /// <summary>为桌面上的一批项目生成匹配计划；匹配不上的项目会原样保留在桌面。</summary>
+    /// <summary>为桌面项目生成匹配计划；未匹配项由调用方归入“其他”。</summary>
     public static SmartImportPlan BuildPlan(IReadOnlyList<SmartImportTarget> targets, IReadOnlyList<string> paths)
     {
         var buckets = new Dictionary<Guid, List<string>>();
@@ -130,7 +135,7 @@ internal static class SmartImportService
         var synonyms = SynonymsFor(ResolveTypeKey(signals));
         if (synonyms.Length == 0)
         {
-            // 类型无法归纳（例如普通文本说明文件）时不猜测归属，保留在桌面。
+            // 类型无法归纳时交给调用方的“其他”分类处理。
             return null;
         }
 

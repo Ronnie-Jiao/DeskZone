@@ -23,8 +23,18 @@ public sealed class JsonSettingsStore : ISettingsStore
             return default;
         }
 
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return await JsonSerializer.DeserializeAsync<T>(stream, _options, cancellationToken);
+        try
+        {
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return await JsonSerializer.DeserializeAsync<T>(stream, _options, cancellationToken);
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException)
+        {
+            // A damaged settings file must not prevent the whole desktop panel
+            // from starting. Keep the bad file for diagnosis and use defaults.
+            TryQuarantine(path);
+            return default;
+        }
     }
 
     public async Task SaveAsync<T>(string key, T value, CancellationToken cancellationToken = default)
@@ -40,6 +50,19 @@ public sealed class JsonSettingsStore : ISettingsStore
         }
 
         File.Move(temp, path, overwrite: true);
+    }
+
+    private static void TryQuarantine(string path)
+    {
+        try
+        {
+            var quarantined = $"{path}.bad-{DateTime.Now:yyyyMMdd-HHmmss}";
+            File.Move(path, quarantined, overwrite: false);
+        }
+        catch
+        {
+            // Quarantine is best effort; defaults are still safe to use.
+        }
     }
 
     private string GetPath(string key)

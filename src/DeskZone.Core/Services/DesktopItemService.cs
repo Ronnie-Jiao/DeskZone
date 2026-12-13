@@ -41,6 +41,9 @@ public sealed class DesktopItemService : IDesktopItemService
             cancellationToken);
     }
 
+    public Task RemoveRecentlyOpenedItemAsync(Guid itemId, CancellationToken cancellationToken = default) =>
+        _store.RemoveRecentlyOpenedItemAsync(itemId, cancellationToken);
+
     public async Task<DesktopItem> RenameDisplayNameAsync(
         DesktopItem item,
         string displayName,
@@ -202,12 +205,16 @@ public sealed class DesktopItemService : IDesktopItemService
     public async Task<MoveItemsResult> MovePathsIntoCategoryAsync(
         Guid categoryId,
         IEnumerable<string> paths,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<DuplicateNameConflict, DuplicateNameDecision>? resolveConflict = null)
     {
-        _ = await RequireCategoryAsync(categoryId, cancellationToken);
+        var category = await RequireCategoryAsync(categoryId, cancellationToken);
 
         var failures = new List<AddReferenceFailure>();
+        var moves = new List<ManagedMoveRecord>();
         var moved = 0;
+        var skipped = 0;
+        var nonUndoableMoved = 0;
         var nextOrder = await _store.GetNextItemOrderAsync(categoryId, cancellationToken);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var targetDirectory = Path.Combine(_managedStorageDirectory, categoryId.ToString("N"));
@@ -249,60 +256,97 @@ public sealed class DesktopItemService : IDesktopItemService
             var existing = await _store.FindItemByOriginalPathAsync(fullPath, DesktopItemMode.Reference, cancellationToken);
             var targetPath = string.Empty;
             var movedOnDisk = false;
+            string? replacedBackupPath = null;
+            Guid? undoableItemId = null;
 
             try
             {
                 Directory.CreateDirectory(targetDirectory);
-                targetPath = GetDestinationPath(targetDirectory, displayName);
-                MovePath(fullPath, targetPath);
-                movedOnDisk = true;
+                targetPath = Path.Combine(targetDirectory, displayName);
 
-                var now = DateTimeOffset.UtcNow;
-                if (existing is null)
+                if (PathExists(targetPath))
                 {
-                    await _store.InsertItemsAsync(
-                        new[]
-                        {
-                            new DesktopItem(
-                                Guid.NewGuid(),
-                                categoryId,
-                                DesktopItemMode.Managed,
-                                fullPath,
-                                targetPath,
-                                Path.GetFileName(Path.TrimEndingDirectorySeparator(targetPath)),
-                                itemType.Value,
-                                nextOrder++,
-                                false,
-                                now,
-                                now)
-                        },
-                        cancellationToken);
+                    if (resolveConflict is null)
+                    {
+                        throw new IOException($"目标目录中已存在同名项目“{displayName}”，为避免覆盖或自动改名，未移动该项目。");
+                    }
+
+                    var sourceState = GetPathState(fullPath);
+                    var targetState = GetPathState(targetPath);
+                    var decision = resolveConflict(new DuplicateNameConflict(
+                        category.Name,
+                        fullPath,
+                        targetPath,
+                        Directory.Exists(fullPath),
+                        Directory.Exists(targetPath)));
+                    if (decision != DuplicateNameDecision.Overwrite)
+                    {
+                        skipped++;
+                        continue;
+                    }
+
+                    replacedBackupPath = await ReplaceManagedPathAsync(
+                        categoryId, fullPath, targetPath, itemType.Value, existing, nextOrder++,
+                        sourceState, targetState, cancellationToken);
                 }
                 else
                 {
-                    var updated = existing with
+                    await MovePathAsync(fullPath, targetPath, cancellationToken);
+                    movedOnDisk = true;
+
+                    var now = DateTimeOffset.UtcNow;
+                    var movedItemId = existing?.Id ?? Guid.NewGuid();
+                    if (existing is null)
                     {
-                        CategoryId = categoryId,
-                        ItemMode = DesktopItemMode.Managed,
-                        ManagedPath = targetPath,
-                        DisplayName = Path.GetFileName(Path.TrimEndingDirectorySeparator(targetPath)),
-                        ItemType = itemType.Value,
-                        CustomOrder = existing.CategoryId == categoryId ? existing.CustomOrder : nextOrder++,
-                        IsMissing = false,
-                        UpdatedAt = now
-                    };
-                    await _store.UpdateItemAsync(updated, cancellationToken);
+                        await _store.InsertItemsAsync(
+                            new[]
+                            {
+                                new DesktopItem(
+                                    movedItemId, categoryId, DesktopItemMode.Managed,
+                                    fullPath, targetPath, displayName, itemType.Value,
+                                    nextOrder++, false, now, now)
+                            },
+                            cancellationToken);
+                    }
+                    else
+                    {
+                        var updated = existing with
+                        {
+                            CategoryId = categoryId,
+                            ItemMode = DesktopItemMode.Managed,
+                            ManagedPath = targetPath,
+                            DisplayName = displayName,
+                            ItemType = itemType.Value,
+                            CustomOrder = existing.CategoryId == categoryId ? existing.CustomOrder : nextOrder++,
+                            IsMissing = false,
+                            UpdatedAt = now
+                        };
+                        await _store.UpdateItemAsync(updated, cancellationToken);
+                    }
+
+                    undoableItemId = movedItemId;
                 }
             }
             catch (Exception ex)
             {
                 if (movedOnDisk)
                 {
-                    TryMovePath(targetPath, fullPath);
+                    await TryMovePathAsync(targetPath, fullPath, CancellationToken.None);
                 }
 
                 failures.Add(new AddReferenceFailure(fullPath, ex.Message));
                 continue;
+            }
+
+            if (undoableItemId is Guid recordedItemId)
+            {
+                moves.Add(new ManagedMoveRecord(recordedItemId, categoryId, fullPath, targetPath));
+            }
+            else
+            {
+                // Replacements keep the old file in the overwrite backup; the
+                // database row was rewritten, so this move is not reversible.
+                nonUndoableMoved++;
             }
 
             try
@@ -311,8 +355,8 @@ public sealed class DesktopItemService : IDesktopItemService
                     OperationType.ManagedMove,
                     fullPath,
                     targetPath,
-                    new { categoryId, itemType },
-                    canUndo: true,
+                    new { categoryId, itemType, replacedBackupPath },
+                    canUndo: replacedBackupPath is null,
                     cancellationToken);
             }
             catch
@@ -323,7 +367,248 @@ public sealed class DesktopItemService : IDesktopItemService
             moved++;
         }
 
-        return new MoveItemsResult(moved, failures);
+        return new MoveItemsResult(moved, failures, skipped, moves, nonUndoableMoved);
+    }
+
+    public async Task<ManagedMoveUndoResult> UndoManagedMovesAsync(
+        IReadOnlyList<ManagedMoveRecord> moves,
+        CancellationToken cancellationToken = default)
+    {
+        var failures = new List<AddReferenceFailure>();
+        var restored = 0;
+
+        foreach (var move in moves ?? Array.Empty<ManagedMoveRecord>())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var item = await _store.GetItemAsync(move.ItemId, cancellationToken);
+            if (item is null)
+            {
+                failures.Add(new AddReferenceFailure(move.SourcePath, "项目记录已不存在，无法撤销。"));
+                continue;
+            }
+
+            if (!PathsEqual(item.ActivePath, move.DestinationPath))
+            {
+                failures.Add(new AddReferenceFailure(move.SourcePath, "项目已不在导入时的位置。"));
+                continue;
+            }
+
+            if (!PathExists(move.DestinationPath))
+            {
+                failures.Add(new AddReferenceFailure(move.SourcePath, "收纳位置的文件已经不存在。"));
+                continue;
+            }
+
+            if (PathExists(move.SourcePath))
+            {
+                failures.Add(new AddReferenceFailure(move.SourcePath, "桌面原位置已有同名项目。"));
+                continue;
+            }
+
+            try
+            {
+                var parentDirectory = Path.GetDirectoryName(move.SourcePath);
+                if (!string.IsNullOrEmpty(parentDirectory))
+                {
+                    Directory.CreateDirectory(parentDirectory);
+                }
+
+                await MovePathAsync(move.DestinationPath, move.SourcePath, cancellationToken);
+                try
+                {
+                    await _store.DeleteItemsAsync(new[] { move.ItemId }, cancellationToken);
+                }
+                catch
+                {
+                    await TryMovePathAsync(move.SourcePath, move.DestinationPath, CancellationToken.None);
+                    throw;
+                }
+
+                restored++;
+            }
+            catch (Exception ex)
+            {
+                failures.Add(new AddReferenceFailure(move.SourcePath, ex.Message));
+            }
+        }
+
+        return new ManagedMoveUndoResult(restored, failures);
+    }
+
+    private async Task<string> ReplaceManagedPathAsync(
+        Guid categoryId,
+        string sourcePath,
+        string targetPath,
+        DesktopItemType sourceType,
+        DesktopItem? sourceReference,
+        int nextOrder,
+        PathState sourceState,
+        PathState targetState,
+        CancellationToken cancellationToken)
+    {
+        if (!PathExists(sourcePath) || !PathExists(targetPath))
+        {
+            throw new IOException("来源或已有项目已发生变化，请重新操作。");
+        }
+
+        var allItems = new List<DesktopItem>();
+        var categories = await _store.GetCategoriesAsync(includeSystem: true, cancellationToken: cancellationToken);
+        foreach (var category in categories)
+        {
+            allItems.AddRange(await _store.GetItemsByCategoryAsync(category.Id, cancellationToken));
+        }
+
+        var exactItems = allItems.Where(item => IsSamePathForReplacement(item.ActivePath, targetPath)).ToArray();
+        var nestedItems = Directory.Exists(targetPath)
+            ? allItems.Where(item => IsDescendantPathForReplacement(item.ActivePath, targetPath)).ToArray()
+            : Array.Empty<DesktopItem>();
+        var primary = exactItems.FirstOrDefault(item => item.CategoryId == categoryId)
+            ?? exactItems.FirstOrDefault()
+            ?? sourceReference;
+        var displayName = GetDisplayName(sourcePath);
+        var now = DateTimeOffset.UtcNow;
+        var backupDirectory = Path.Combine(
+            _managedStorageDirectory,
+            "覆盖备份",
+            $"{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}");
+        var backupPath = Path.Combine(backupDirectory, GetDisplayName(targetPath));
+        var updates = new List<DesktopItem>();
+        var removedReferences = new List<Guid>();
+        DesktopItem? inserted = null;
+
+        foreach (var item in exactItems)
+        {
+            updates.Add(item with
+            {
+                CategoryId = item.Id == primary?.Id ? categoryId : item.CategoryId,
+                ItemMode = DesktopItemMode.Managed,
+                OriginalPath = sourcePath,
+                ManagedPath = targetPath,
+                DisplayName = displayName,
+                ItemType = sourceType,
+                CustomOrder = item.Id == primary?.Id && item.CategoryId != categoryId ? nextOrder : item.CustomOrder,
+                IsMissing = false,
+                UpdatedAt = now
+            });
+        }
+
+        if (exactItems.Length == 0 && primary is not null)
+        {
+            updates.Add(primary with
+            {
+                CategoryId = categoryId,
+                ItemMode = DesktopItemMode.Managed,
+                OriginalPath = sourcePath,
+                ManagedPath = targetPath,
+                DisplayName = displayName,
+                ItemType = sourceType,
+                CustomOrder = primary.CategoryId == categoryId ? primary.CustomOrder : nextOrder,
+                IsMissing = false,
+                UpdatedAt = now
+            });
+        }
+        else if (sourceReference is not null && sourceReference.Id != primary?.Id)
+        {
+            removedReferences.Add(sourceReference.Id);
+        }
+
+        if (primary is null)
+        {
+            inserted = new DesktopItem(
+                Guid.NewGuid(), categoryId, DesktopItemMode.Managed, sourcePath, targetPath,
+                displayName, sourceType, nextOrder, false, now, now);
+        }
+
+        // Independently tracked children of a replaced folder continue to point
+        // to the preserved folder, instead of silently referring to new files.
+        foreach (var item in nestedItems)
+        {
+            var preservedPath = Path.Combine(backupPath, Path.GetRelativePath(targetPath, item.ActivePath));
+            updates.Add(item.ItemMode == DesktopItemMode.Managed
+                ? item with { ManagedPath = preservedPath, UpdatedAt = now }
+                : item with { OriginalPath = preservedPath, UpdatedAt = now });
+        }
+
+        var originalBackedUp = false;
+        var sourceMoved = false;
+        try
+        {
+            if (GetPathState(sourcePath) != sourceState || GetPathState(targetPath) != targetState)
+            {
+                throw new IOException("来源或已有项目在等待确认时发生变化，请重新操作");
+            }
+            Directory.CreateDirectory(backupDirectory);
+            await MovePathAsync(targetPath, backupPath, cancellationToken);
+            originalBackedUp = true;
+            await MovePathAsync(sourcePath, targetPath, cancellationToken);
+            sourceMoved = true;
+            await _store.CommitItemReplacementAsync(inserted, updates, removedReferences, cancellationToken);
+            return backupPath;
+        }
+        catch (Exception ex)
+        {
+            var recoveryIssues = new List<string>();
+            if (sourceMoved)
+            {
+                try
+                {
+                    if (PathExists(sourcePath)) throw new IOException("来源位置已被占用");
+                    await MovePathAsync(targetPath, sourcePath, CancellationToken.None);
+                }
+                catch (Exception rollbackEx)
+                {
+                    recoveryIssues.Add($"新项目未能移回桌面，可能位于“{targetPath}”：{rollbackEx.Message}");
+                }
+            }
+
+            if (originalBackedUp)
+            {
+                try
+                {
+                    if (PathExists(targetPath)) throw new IOException("原位置已被占用");
+                    await MovePathAsync(backupPath, targetPath, CancellationToken.None);
+                }
+                catch (Exception rollbackEx)
+                {
+                    recoveryIssues.Add($"原有项目保存在“{backupPath}”：{rollbackEx.Message}");
+                }
+            }
+
+            if (recoveryIssues.Count > 0)
+            {
+                throw new IOException($"覆盖未完成：{ex.Message}。{string.Join("；", recoveryIssues)}", ex);
+            }
+
+            throw new IOException($"覆盖未完成，请检查来源和目标位置：{ex.Message}", ex);
+        }
+    }
+
+    private readonly record struct PathState(FileAttributes Attributes, long? Length, DateTime CreatedUtc, DateTime ModifiedUtc);
+
+    private static PathState GetPathState(string path)
+    {
+        var attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.Directory) != 0)
+        {
+            var directory = new DirectoryInfo(path);
+            return new PathState(attributes, null, directory.CreationTimeUtc, directory.LastWriteTimeUtc);
+        }
+
+        var file = new FileInfo(path);
+        return new PathState(attributes, file.Length, file.CreationTimeUtc, file.LastWriteTimeUtc);
+    }
+
+    private static bool IsSamePathForReplacement(string candidate, string target)
+    {
+        try { return PathsEqual(candidate, target); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return false; }
+    }
+
+    private static bool IsDescendantPathForReplacement(string candidate, string target)
+    {
+        try { return !PathsEqual(candidate, target) && IsInsideDirectory(candidate, target); }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { return false; }
     }
 
     public async Task<bool> ReplaceShortcutWithPathAsync(
@@ -382,11 +667,11 @@ public sealed class DesktopItemService : IDesktopItemService
 
             if (PathExists(targetPath))
             {
-                MovePath(targetPath, backupPath);
+                await MovePathAsync(targetPath, backupPath, cancellationToken);
                 existingBackedUp = true;
             }
 
-            MovePath(stagedPath, targetPath);
+            await MovePathAsync(stagedPath, targetPath, cancellationToken);
             replacementInstalled = true;
 
             var updated = existing with
@@ -492,7 +777,7 @@ public sealed class DesktopItemService : IDesktopItemService
 
             if (existingBackedUp && File.Exists(backupPath) && !File.Exists(targetPath))
             {
-                TryMovePath(backupPath, targetPath);
+                await TryMovePathAsync(backupPath, targetPath, CancellationToken.None);
             }
 
             throw;
@@ -539,7 +824,7 @@ public sealed class DesktopItemService : IDesktopItemService
         {
             if (sourceExists && !samePath)
             {
-                MovePath(sourcePath, targetPath);
+                await MovePathAsync(sourcePath, targetPath, cancellationToken);
                 movedOnDisk = true;
             }
             else if (!sourceExists && !PathExists(targetPath))
@@ -553,7 +838,7 @@ public sealed class DesktopItemService : IDesktopItemService
         {
             if (movedOnDisk)
             {
-                TryMovePath(targetPath, sourcePath);
+                await TryMovePathAsync(targetPath, sourcePath, CancellationToken.None);
             }
 
             throw;
@@ -818,7 +1103,37 @@ public sealed class DesktopItemService : IDesktopItemService
         return candidate;
     }
 
-    private static void MovePath(string sourcePath, string destinationPath)
+    private static async Task MovePathAsync(
+        string sourcePath,
+        string destinationPath,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!PathExists(sourcePath))
+        {
+            throw new FileNotFoundException("要移动的项目已经不存在。", sourcePath);
+        }
+
+        if (PathExists(destinationPath))
+        {
+            throw new IOException($"目标位置已存在同名项目：“{destinationPath}”。");
+        }
+
+        if (!IsCrossVolume(sourcePath, destinationPath))
+        {
+            MovePathOnSameVolume(sourcePath, destinationPath);
+            return;
+        }
+
+        // Cross-volume directory moves are not supported by Directory.Move and
+        // large file copies block the caller. Run the copy/delete fallback on a
+        // worker thread so the panel remains responsive.
+        await Task.Run(
+            () => MoveAcrossVolumes(sourcePath, destinationPath, cancellationToken),
+            cancellationToken);
+    }
+
+    private static void MovePathOnSameVolume(string sourcePath, string destinationPath)
     {
         if (Directory.Exists(sourcePath))
         {
@@ -830,13 +1145,210 @@ public sealed class DesktopItemService : IDesktopItemService
         }
     }
 
-    private static void TryMovePath(string sourcePath, string destinationPath)
+    private static void MoveAcrossVolumes(
+        string sourcePath,
+        string destinationPath,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Directory.Exists(sourcePath))
+        {
+            var stagingPath = destinationPath + ".dz-moving-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                CopyDirectoryAcrossVolumes(sourcePath, stagingPath, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.Move(stagingPath, destinationPath);
+            }
+            catch
+            {
+                TryDeletePath(stagingPath);
+                throw;
+            }
+
+            try
+            {
+                ClearReadOnlyAttributes(sourcePath);
+                Directory.Delete(sourcePath, recursive: true);
+            }
+            catch (Exception ex)
+            {
+                throw new IOException(
+                    $"已复制到目标位置，但无法删除源文件夹“{sourcePath}”。请手动删除源位置后重试。",
+                    ex);
+            }
+
+            return;
+        }
+
+        if (!File.Exists(sourcePath))
+        {
+            throw new FileNotFoundException("要移动的项目已经不存在。", sourcePath);
+        }
+
+        var fileStagingPath = destinationPath + ".dz-moving-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            File.Copy(sourcePath, fileStagingPath, overwrite: false);
+            CopyFileMetadata(sourcePath, fileStagingPath);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(fileStagingPath, destinationPath);
+        }
+        catch
+        {
+            TryDeletePath(fileStagingPath);
+            throw;
+        }
+
+        try
+        {
+            ClearReadOnlyAttributes(sourcePath);
+            File.Delete(sourcePath);
+        }
+        catch (Exception ex)
+        {
+            throw new IOException(
+                $"已复制到目标位置，但无法删除源文件“{sourcePath}”。请手动删除源位置后重试。",
+                ex);
+        }
+    }
+
+    private static void CopyDirectoryAcrossVolumes(
+        string sourceDirectory,
+        string destinationDirectory,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var sourceInfo = new DirectoryInfo(sourceDirectory);
+        if ((sourceInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new NotSupportedException(
+                $"目录“{sourceDirectory}”包含符号链接或联接点，暂不支持跨盘移动。");
+        }
+
+        Directory.CreateDirectory(destinationDirectory);
+        foreach (var file in sourceInfo.EnumerateFiles())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((file.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new NotSupportedException(
+                    $"文件“{file.FullName}”是符号链接，暂不支持跨盘移动。");
+            }
+
+            var targetPath = Path.Combine(destinationDirectory, file.Name);
+            File.Copy(file.FullName, targetPath, overwrite: false);
+            CopyFileMetadata(file.FullName, targetPath);
+        }
+
+        foreach (var directory in sourceInfo.EnumerateDirectories())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CopyDirectoryAcrossVolumes(
+                directory.FullName,
+                Path.Combine(destinationDirectory, directory.Name),
+                cancellationToken);
+        }
+
+        try
+        {
+            Directory.SetCreationTimeUtc(destinationDirectory, sourceInfo.CreationTimeUtc);
+            Directory.SetLastWriteTimeUtc(destinationDirectory, sourceInfo.LastWriteTimeUtc);
+            File.SetAttributes(destinationDirectory, sourceInfo.Attributes & ~FileAttributes.ReparsePoint);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+        {
+            // Metadata preservation is best effort; the data copy already succeeded.
+        }
+    }
+
+    private static void CopyFileMetadata(string sourcePath, string destinationPath)
+    {
+        try
+        {
+            File.SetCreationTimeUtc(destinationPath, File.GetCreationTimeUtc(sourcePath));
+            File.SetLastWriteTimeUtc(destinationPath, File.GetLastWriteTimeUtc(sourcePath));
+            File.SetAttributes(
+                destinationPath,
+                File.GetAttributes(sourcePath) & ~FileAttributes.ReparsePoint);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+        {
+            // Metadata preservation is best effort; the content copy already succeeded.
+        }
+    }
+
+    private static void ClearReadOnlyAttributes(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReadOnly) != 0)
+            {
+                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            }
+
+            if ((attributes & FileAttributes.Directory) != 0)
+            {
+                foreach (var child in Directory.EnumerateFileSystemEntries(path))
+                {
+                    ClearReadOnlyAttributes(child);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The subsequent delete reports the actionable failure.
+        }
+    }
+
+    private static bool IsCrossVolume(string sourcePath, string destinationPath)
+    {
+        try
+        {
+            var sourceRoot = Path.GetPathRoot(Path.GetFullPath(sourcePath));
+            var destinationRoot = Path.GetPathRoot(Path.GetFullPath(destinationPath));
+            return !string.IsNullOrWhiteSpace(sourceRoot) &&
+                   !string.IsNullOrWhiteSpace(destinationRoot) &&
+                   !string.Equals(sourceRoot, destinationRoot, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeletePath(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                ClearReadOnlyAttributes(path);
+                Directory.Delete(path, recursive: true);
+            }
+            else if (File.Exists(path))
+            {
+                File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.ReadOnly);
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of a partial cross-volume copy.
+        }
+    }
+
+    private static async Task TryMovePathAsync(
+        string sourcePath,
+        string destinationPath,
+        CancellationToken cancellationToken)
     {
         try
         {
             if (PathExists(sourcePath) && !PathExists(destinationPath))
             {
-                MovePath(sourcePath, destinationPath);
+                await MovePathAsync(sourcePath, destinationPath, cancellationToken);
             }
         }
         catch

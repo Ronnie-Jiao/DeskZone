@@ -10,8 +10,11 @@ namespace DeskZone.Shell;
 /// </summary>
 public sealed class WindowsDesktopHostService : IDesktopHostService
 {
-    private const int SmCxScreen = 0;
-    private const int SmCyScreen = 1;
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
+    private const uint MonitorDefaultToNearest = 2;
     private const int GwlExStyle = -20;
     private const int GwlStyle = -16;
     private const long WsExToolWindow = 0x00000080L;
@@ -44,18 +47,23 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
             return true;
         }
 
-        var desktopOwner = FindDesktopShellWindow();
+        var monitorRect = GetMonitorRect(MonitorFromWindow(windowHandle, MonitorDefaultToNearest));
+        var desktopOwner = FindDesktopShellWindow(monitorRect);
         if (desktopOwner == IntPtr.Zero || !GetWindowRect(windowHandle, out var windowRect))
         {
             return false;
         }
 
-        var screenWidth = GetSystemMetrics(SmCxScreen);
-        var screenHeight = GetSystemMetrics(SmCyScreen);
         var panelWidth = windowRect.Right - windowRect.Left;
         var panelHeight = windowRect.Bottom - windowRect.Top;
-        var left = Math.Clamp(windowRect.Left, 0, Math.Max(0, screenWidth - panelWidth));
-        var top = Math.Clamp(windowRect.Top, 0, Math.Max(0, screenHeight - panelHeight));
+        var left = Math.Clamp(
+            windowRect.Left,
+            monitorRect.Left,
+            Math.Max(monitorRect.Left, monitorRect.Right - panelWidth));
+        var top = Math.Clamp(
+            windowRect.Top,
+            monitorRect.Top,
+            Math.Max(monitorRect.Top, monitorRect.Bottom - panelHeight));
         var hostPosition = new Point { X = left, Y = top };
         if (!ScreenToClient(desktopOwner, ref hostPosition))
         {
@@ -167,22 +175,30 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
                 return false;
             }
 
-            var hostPosition = new Point { X = rect.Left, Y = rect.Top };
-            if (!ScreenToClient(_desktopOwner, ref hostPosition) ||
-                !SetWindowPos(
-                    windowHandle,
-                    IntPtr.Zero,
-                    hostPosition.X,
-                    hostPosition.Y,
-                    0,
-                    0,
-                    SetWindowPosNoSize |
-                    SetWindowPosNoActivate |
-                    SwpNoZOrder |
-                    SetWindowPosShowWindow))
+            var monitorRect = GetMonitorRect(MonitorFromWindow(windowHandle, MonitorDefaultToNearest));
+            var panelWidth = rect.Right - rect.Left;
+            var panelHeight = rect.Bottom - rect.Top;
+            var left = Math.Clamp(rect.Left, monitorRect.Left, Math.Max(monitorRect.Left, monitorRect.Right - panelWidth));
+            var top = Math.Clamp(rect.Top, monitorRect.Top, Math.Max(monitorRect.Top, monitorRect.Bottom - panelHeight));
+            if (left != rect.Left || top != rect.Top)
             {
-                ClearAttachment();
-                return false;
+                var hostPosition = new Point { X = left, Y = top };
+                if (!ScreenToClient(_desktopOwner, ref hostPosition) ||
+                    !SetWindowPos(
+                        windowHandle,
+                        IntPtr.Zero,
+                        hostPosition.X,
+                        hostPosition.Y,
+                        0,
+                        0,
+                        SetWindowPosNoSize |
+                        SetWindowPosNoActivate |
+                        SwpNoZOrder |
+                        SetWindowPosShowWindow))
+                {
+                    ClearAttachment();
+                    return false;
+                }
             }
 
             _ = ShowWindow(windowHandle, ShowWindowNoActivateCommand);
@@ -193,7 +209,7 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
         return false;
     }
 
-    private static IntPtr FindDesktopShellWindow()
+    private static IntPtr FindDesktopShellWindow(Rect targetMonitor)
     {
         var progman = FindWindow("Progman", "Program Manager");
         if (progman != IntPtr.Zero)
@@ -218,7 +234,7 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
             }
 
             var workerWindow = FindWindowEx(IntPtr.Zero, topLevelWindow, "WorkerW", null);
-            if (workerWindow != IntPtr.Zero && IsUsableDesktopHost(workerWindow))
+            if (workerWindow != IntPtr.Zero && IsUsableDesktopHost(workerWindow, targetMonitor))
             {
                 desktopShellWindow = workerWindow;
                 return false;
@@ -231,13 +247,13 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
             // Use the full-screen desktop view itself as the host so the
             // component can render above desktop icons but below app windows.
             var childWorkerWindow = FindWindowEx(topLevelWindow, IntPtr.Zero, "WorkerW", null);
-            if (childWorkerWindow != IntPtr.Zero && IsUsableDesktopHost(childWorkerWindow))
+            if (childWorkerWindow != IntPtr.Zero && IsUsableDesktopHost(childWorkerWindow, targetMonitor))
             {
                 desktopShellWindow = desktopView;
                 return false;
             }
 
-            if (desktopShellWindow == IntPtr.Zero && IsUsableDesktopHost(topLevelWindow))
+            if (desktopShellWindow == IntPtr.Zero && IsUsableDesktopHost(topLevelWindow, targetMonitor))
             {
                 desktopShellWindow = topLevelWindow;
             }
@@ -248,7 +264,7 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
         return desktopShellWindow;
     }
 
-    private static bool IsUsableDesktopHost(IntPtr windowHandle)
+    private static bool IsUsableDesktopHost(IntPtr windowHandle, Rect targetMonitor)
     {
         if (!IsWindow(windowHandle) || !GetWindowRect(windowHandle, out var rect))
         {
@@ -257,10 +273,39 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
 
         var width = rect.Right - rect.Left;
         var height = rect.Bottom - rect.Top;
-        var screenWidth = GetSystemMetrics(SmCxScreen);
-        var screenHeight = GetSystemMetrics(SmCyScreen);
-        return screenWidth > 0 && screenHeight > 0 &&
-               width >= screenWidth / 2 && height >= screenHeight / 2;
+        var targetWidth = targetMonitor.Right - targetMonitor.Left;
+        var targetHeight = targetMonitor.Bottom - targetMonitor.Top;
+        if (targetWidth <= 0 || targetHeight <= 0 ||
+            width < targetWidth / 2 || height < targetHeight / 2)
+        {
+            return false;
+        }
+
+        // A primary-only WorkerW must not be used for a panel on a secondary
+        // monitor, otherwise the child window is clipped by its parent.
+        var centerX = targetMonitor.Left + targetWidth / 2;
+        var centerY = targetMonitor.Top + targetHeight / 2;
+        return rect.Left <= centerX && rect.Right >= centerX &&
+               rect.Top <= centerY && rect.Bottom >= centerY;
+    }
+
+    private static Rect GetMonitorRect(IntPtr monitorHandle)
+    {
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (monitorHandle != IntPtr.Zero && GetMonitorInfo(monitorHandle, ref info))
+        {
+            return info.Monitor;
+        }
+
+        var left = GetSystemMetrics(SmXVirtualScreen);
+        var top = GetSystemMetrics(SmYVirtualScreen);
+        return new Rect
+        {
+            Left = left,
+            Top = top,
+            Right = left + GetSystemMetrics(SmCxVirtualScreen),
+            Bottom = top + GetSystemMetrics(SmCyVirtualScreen)
+        };
     }
 
     private static void RestoreWindow(
@@ -312,6 +357,15 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
         public int Y;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int Size;
+        public Rect Monitor;
+        public Rect Work;
+        public uint Flags;
+    }
+
     private delegate bool EnumWindowsCallback(IntPtr windowHandle, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -356,6 +410,13 @@ public sealed class WindowsDesktopHostService : IDesktopHostService
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int index);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr windowHandle, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr monitorHandle, ref MonitorInfo monitorInfo);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
