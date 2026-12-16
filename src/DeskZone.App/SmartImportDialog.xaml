@@ -60,6 +60,59 @@
             </Setter>
         </Style>
 
+        <Style x:Key="ConflictCheckBox" TargetType="CheckBox">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="#3D5068" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type CheckBox}">
+                        <StackPanel Orientation="Horizontal" Background="Transparent">
+                            <Border x:Name="Box"
+                                    Width="18"
+                                    Height="18"
+                                    CornerRadius="6"
+                                    Background="White"
+                                    BorderBrush="#C9DAEA"
+                                    BorderThickness="1"
+                                    VerticalAlignment="Center">
+                                <Path x:Name="CheckMark"
+                                      Width="10"
+                                      Height="8"
+                                      Data="M 1,4 L 4,7 L 9,1"
+                                      Stroke="White"
+                                      StrokeThickness="2"
+                                      StrokeLineJoin="Round"
+                                      Stretch="Uniform"
+                                      Visibility="Collapsed"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                            </Border>
+                            <ContentPresenter Margin="8,0,0,0"
+                                              VerticalAlignment="Center"
+                                              Content="{TemplateBinding Content}"
+                                              RecognizesAccessKey="False" />
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Box" Property="BorderBrush" Value="#126FF7" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Box" Property="Background" Value="#126FF7" />
+                                <Setter TargetName="Box" Property="BorderBrush" Value="#126FF7" />
+                                <Setter TargetName="CheckMark" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource DialogButtonBase}">
             <Setter Property="Background" Value="#126FF7" />
             <Setter Property="Foreground" Value="White" />
@@ -113,7 +166,7 @@
             Margin="24"
             CornerRadius="18"
             Background="White"
-            BorderBrush="#E2EDF9"
+            BorderBrush="Transparent"
             BorderThickness="1">
         <Border.Effect>
             <DropShadowEffect BlurRadius="22" ShadowDepth="5" Direction="270" Opacity="0.20" Color="#0B2447" />
@@ -215,13 +268,17 @@
                     BorderBrush="#EDF4FB"
                     BorderThickness="0,1,0,0"
                     CornerRadius="0,0,17,17">
-                <StackPanel x:Name="FooterPanel"
-                            Orientation="Horizontal"
-                            HorizontalAlignment="Right" />
+                <StackPanel>
+                    <StackPanel x:Name="FooterOptionsPanel"
+                                Visibility="Collapsed" />
+                    <StackPanel x:Name="FooterPanel"
+                                Orientation="Horizontal"
+                                HorizontalAlignment="Right" />
+                </StackPanel>
             </Border>
 
             <Border Grid.Row="0"
-                    Height="4"
+                    Height="17"
                     VerticalAlignment="Top"
                     CornerRadius="17,17,0,0"
                     Panel.ZIndex="2">
@@ -231,6 +288,13 @@
                         <GradientStop Color="#31CDEE" Offset="1" />
                     </LinearGradientBrush>
                 </Border.Background>
+                <Border.OpacityMask>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop Color="#FF000000" Offset="0" />
+                        <GradientStop Color="#FF000000" Offset="0.235" />
+                        <GradientStop Color="#00000000" Offset="0.3" />
+                    </LinearGradientBrush>
+                </Border.OpacityMask>
             </Border>
         </Grid>
     </Border>

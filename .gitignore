@@ -30,6 +30,9 @@ packages/
 # Installer output
 installer/output/
 
+# Private copyright application materials
+docs/copyright/
+
 # Prototype vendor files downloaded locally
 prototype/hatchable/public/vendor/*.js
 !prototype/hatchable/public/vendor/.gitkeep

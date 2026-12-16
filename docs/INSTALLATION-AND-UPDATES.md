@@ -24,7 +24,7 @@ DeskZone 的程序可以被更新、替换或重新安装，但用户已经产�
 新用户首次安装时，程序文件默认位于：
 
 ```text
-D:\DeskZone\
+%LOCALAPPDATA%\Programs\DeskZone\
 ```
 
 两者不能混用。安装器只能替换程序目录中的文件，不得把用户数据库或设置复制到安装目录，也不得在升级时清理数据根目录。
@@ -182,11 +182,12 @@ DataPaths.RootDirectory
 当前仓库已经提供可执行的用户级安装方案：
 
 1. `installer/Publish-DeskZone.ps1` 负责生成独立发布目录。
-2. `installer/Install-DeskZone.ps1` 负责首次安装、覆盖升级、验证和卸载。
-3. 新用户首次安装时，安装器默认使用 `D:\DeskZone`；已有安装继续使用用户数据中记录的原安装目录，用户数据使用 `%LOCALAPPDATA%\DeskZone`。
+2. `installer/SetupUi/DeskZone.Setup.csproj` 是 WPF 安装/卸载窗口和真实安装引擎；`Build-DeskZoneInstaller.ps1` 会把它的程序集合并进发布目录，由 `DeskZone.iss` 解包，将载荷暂存到 `%LOCALAPPDATA%\DeskZone\SetupStaging\run-<时间>` 后以非等待方式启动 `DeskZone.Setup.exe --install --source <暂存目录> --cleanup-source`，外层立即退出，避免等待期间任务栏残留 Inno 默认图标按钮；安装窗口关闭后由 `--cleanup-source` 调度清理该暂存目录。安装/卸载窗口标题栏与任务栏统一使用项目 ICO 图标。
+3. 新用户首次安装时默认使用 `%LOCALAPPDATA%\Programs\DeskZone`；已有安装继续使用 `%LOCALAPPDATA%\DeskZone\install-location.json` 中记录的原安装目录，用户数据固定使用 `%LOCALAPPDATA%\DeskZone`。
 4. 升级前自动备份数据库、WAL、SHM 和设置文件。
 5. 程序替换使用临时目录和旧版本回滚目录，替换失败时恢复旧程序。
-6. 普通卸载只删除程序和快捷方式，明确保留用户数据。
+6. 普通卸载只删除程序、快捷方式和卸载注册项，明确保留用户数据；卸载注册项指向已安装的 `DeskZone.Setup.exe --uninstall`。
+7. 旧的 `Install-DeskZone.ps1` / `Start-DeskZoneInstaller.ps1` 保留为 CLI / 回退入口，不再由官方安装包调用。
 
 发布脚本默认生成自包含运行包，不要求目标电脑预装 `.NET 10 Desktop Runtime`。只有明确确认目标电脑已有对应运行时，才传入
 `-SelfContained false` 生成框架依赖包。无论采用哪种发布形式，用户数据目录都不在发布目录中；正式交付不得因为追求体积而启用代码裁剪。

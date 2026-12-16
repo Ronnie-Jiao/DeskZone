@@ -367,27 +367,27 @@ public sealed class WorkspaceViewModel : BindableBase
         category.SetExpanded(expanded);
     }
 
-    public async Task ToggleAllCategoriesAsync(CancellationToken cancellationToken = default)
+    public async Task ToggleAllCategoriesAsync(bool expand, CancellationToken cancellationToken = default)
     {
-        if (Categories.Count == 0)
+        var categories = DisplayedCategories;
+        if (categories.Count == 0)
         {
             return;
         }
 
-        var expand = Categories.Any(category => !category.IsExpanded);
         IsBusy = true;
         try
         {
-            foreach (var category in Categories)
+            foreach (var category in categories)
             {
-                if (category.IsSystem)
+                if (category.IsExpanded == expand)
                 {
-                    category.SetExpanded(expand);
                     continue;
                 }
 
-                if (category.IsExpanded == expand)
+                if (category.IsSystem)
                 {
+                    category.SetExpanded(expand);
                     continue;
                 }
 
@@ -788,6 +788,29 @@ public sealed class WorkspaceViewModel : BindableBase
         }
     }
 
+    public async Task MoveItemsToCategoryAsync(
+        IReadOnlyCollection<Guid> itemIds,
+        CategoryViewModel targetCategory,
+        CancellationToken cancellationToken = default)
+    {
+        if (itemIds.Count == 0)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            await _backend.Items.MoveToCategoryAsync(itemIds, targetCategory.Id, cancellationToken);
+            await ReloadAsync(cancellationToken);
+            StatusMessage = $"已将 {itemIds.Count} 个项目移动到“{targetCategory.Name}”。";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
     public async Task ReorderItemsAsync(
         CategoryViewModel category,
         int sourceIndex,
@@ -841,6 +864,38 @@ public sealed class WorkspaceViewModel : BindableBase
             await _backend.Items.MoveItemToDirectoryAsync(item.Id, desktopDirectory, cancellationToken);
             await ReloadAsync(cancellationToken);
             StatusMessage = $"已将“{item.Name}”移动到桌面。";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task MoveItemsToDesktopAsync(
+        IReadOnlyCollection<DesktopItemViewModel> items,
+        CancellationToken cancellationToken = default)
+    {
+        if (items.Count == 0)
+        {
+            return;
+        }
+
+        var desktopDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (string.IsNullOrWhiteSpace(desktopDirectory))
+        {
+            desktopDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+        }
+
+        IsBusy = true;
+        try
+        {
+            foreach (var item in items)
+            {
+                await _backend.Items.MoveItemToDirectoryAsync(item.Id, desktopDirectory, cancellationToken);
+            }
+
+            await ReloadAsync(cancellationToken);
+            StatusMessage = $"已将 {items.Count} 个项目移动到桌面。";
         }
         finally
         {

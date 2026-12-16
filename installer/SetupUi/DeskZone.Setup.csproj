@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>DeskZone.Setup</AssemblyName>
+    <RootNamespace>DeskZone.InstallerUi</RootNamespace>
+    <ApplicationIcon>..\..\src\DeskZone.App\Assets\DeskZoneLogo.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.2.1</Version>
+    <AssemblyVersion>1.2.1.0</AssemblyVersion>
+    <FileVersion>1.2.1.0</FileVersion>
+    <InformationalVersion>1.2.1</InformationalVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\DeskZoneLogo.png" />
+    <Resource Include="..\..\src\DeskZone.App\Assets\DeskZoneLogo.ico" Link="Assets\DeskZoneLogo.ico" />
+  </ItemGroup>
+</Project>

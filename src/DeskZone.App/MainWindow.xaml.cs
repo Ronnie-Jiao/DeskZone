@@ -46,16 +46,19 @@ public partial class MainWindow : Window
     private static readonly HttpClient UpdateHttpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
     private static readonly HttpClient UpdateDownloadClient = new() { Timeout = TimeSpan.FromMinutes(10) };
     private static readonly Uri UpdateManifestUri = new("https://lumaforge.cn/deskzone/manifest.json");
+    private static readonly TimeSpan AutoUpdateCheckInterval = TimeSpan.FromHours(6);
     private UpdateManifest? _availableUpdate;
     private static readonly Guid PanelId = Guid.Parse("8577142a-f767-41df-b3a2-5b07410f9181");
     private const double StablePanelOpacity = 1.0;
     private const string InternalItemDataFormat = "DeskZone.ItemId";
+    private const string InternalItemIdsDataFormat = "DeskZone.ItemIds";
     private const string InternalItemCategoryDataFormat = "DeskZone.ItemCategoryId";
     private const string InternalCategoryDataFormat = "DeskZone.CategoryId";
     private const string CloseToTraySettingKey = "close-to-tray";
     private const string StartWithWindowsSettingKey = "start-with-windows";
     private const string TransparentModeSettingKey = "transparent-mode";
-    private const string CheckUpdatesOnStartupSettingKey = "check-updates-on-startup";
+    // 沿用旧键名，让此前保存的“启动时检查更新”开关状态继续生效。
+    private const string AutoCheckUpdatesSettingKey = "check-updates-on-startup";
     private const string WindowsStartupRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string WindowsStartupRegistryValueName = "DeskZone";
     private const int WmSize = 0x0005;
@@ -145,10 +148,10 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _categoryClickTimer;
     private readonly DispatcherTimer _fileSystemRefreshTimer;
     private readonly DispatcherTimer _shortcutCleanupTimer;
+    private readonly DispatcherTimer _updateCheckTimer;
     private readonly HashSet<string> _pendingDeletedPaths = new(StringComparer.OrdinalIgnoreCase);
     private Forms.NotifyIcon? _trayIcon;
-    private Forms.ContextMenuStrip? _trayMenu;
-    private Forms.ToolStripMenuItem? _trayUndoImportItem;
+    private TrayMenuWindow? _trayMenuWindow;
     private Drawing.Icon? _trayIconImage;
     private HwndSource? _windowSource;
     private SearchInputWindow? _searchInputWindow;
@@ -171,7 +174,9 @@ public partial class MainWindow : Window
     private bool _closeToTray = true;
     private bool _startWithWindows;
     private bool _transparentMode = true;
-    private bool _checkUpdatesOnStartup;
+    private bool _autoCheckUpdates;
+    private bool _isCheckingUpdates;
+    private string? _notifiedUpdateVersion;
     private double _expandedHeight = 650;
     private const double LogoTextGap = 8;
     private const double MinimumTitleBarDragWidth = 8;
@@ -186,6 +191,7 @@ public partial class MainWindow : Window
 
     private double _productNameTextWidth;
     private double _smartImportNaturalWidth;
+    private DuplicateNameDecision? _smartImportBulkConflictDecision;
     private bool _applyingSettings;
     private bool _locked;
     private DesktopItemViewModel? _dragCandidate;
@@ -195,7 +201,15 @@ public partial class MainWindow : Window
     private Point _categoryDragStartPoint;
     private CategoryViewModel? _pendingCategoryToggle;
     private bool _categoryShiftClick;
-    private DesktopItemViewModel? _selectedItem;
+    private readonly List<DesktopItemViewModel> _selectedItems = new();
+    private DesktopItemViewModel? _pendingSelectionCollapse;
+    private bool _selectionDragStarted;
+    private bool _marqueeCandidate;
+    private bool _marqueeActive;
+    private Point _marqueeStartPoint;
+    private List<DesktopItemViewModel> _marqueeBaseSelection = new();
+    private List<Border> _marqueeCards = new();
+    private ItemsControl? _marqueeCaptureTarget;
     private DateTimeOffset _panelCreatedAt = DateTimeOffset.UtcNow;
 
     public MainWindow(
@@ -267,6 +281,12 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromMinutes(1)
         };
         _shortcutCleanupTimer.Tick += ShortcutCleanupTimer_Tick;
+
+        _updateCheckTimer = new DispatcherTimer
+        {
+            Interval = AutoUpdateCheckInterval
+        };
+        _updateCheckTimer.Tick += async (_, _) => await CheckUpdatesAsync(showProgress: false);
         _backend.FileSystemChanges.Changed += FileSystemChanges_Changed;
 
         InitializeTrayIcon();
@@ -281,6 +301,7 @@ public partial class MainWindow : Window
             _editingRecentItemsDisplayLimitTextBox = null;
             _fileSystemRefreshTimer.Stop();
             _shortcutCleanupTimer.Stop();
+            _updateCheckTimer.Stop();
             _backend.FileSystemChanges.Changed -= FileSystemChanges_Changed;
             DisposeTrayIcon();
         };
@@ -384,26 +405,13 @@ public partial class MainWindow : Window
                 return;
             }
 
-            _trayMenu = new Forms.ContextMenuStrip();
-            _trayMenu.Items.Add("打开 DeskZone", null, (_, _) => Dispatcher.BeginInvoke(ShowFromTray));
-            _trayUndoImportItem = new Forms.ToolStripMenuItem(
-                "撤销上次智能导入",
-                null,
-                (_, _) => Dispatcher.BeginInvoke(new Action(async () => await UndoLastSmartImportAsync(true))))
-            {
-                Enabled = false
-            };
-            _trayMenu.Items.Add(_trayUndoImportItem);
-            _trayMenu.Items.Add(new Forms.ToolStripSeparator());
-            _trayMenu.Items.Add("退出 DeskZone", null, (_, _) => Dispatcher.BeginInvoke(ExitFromTray));
-
             _trayIcon = new Forms.NotifyIcon
             {
                 Icon = _trayIconImage,
                 Text = "DeskZone",
-                ContextMenuStrip = _trayMenu,
                 Visible = true
             };
+            _trayIcon.MouseUp += TrayIcon_MouseUp;
             _trayIcon.DoubleClick += (_, _) => Dispatcher.BeginInvoke(ShowFromTray);
             UpdateSmartImportUndoState();
         }
@@ -411,6 +419,40 @@ public partial class MainWindow : Window
         {
             DisposeTrayIcon();
         }
+    }
+
+    private void TrayIcon_MouseUp(object? sender, Forms.MouseEventArgs e)
+    {
+        if (e.Button != Forms.MouseButtons.Right)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(new Action(ShowTrayMenu));
+    }
+
+    private void ShowTrayMenu()
+    {
+        if (_handlingWindowClose || _allowClose)
+        {
+            return;
+        }
+
+        var menu = new TrayMenuWindow();
+        _trayMenuWindow = menu;
+        menu.SetUndoAvailable(_viewModel.CanUndoSmartImport);
+        menu.OpenRequested += (_, _) => Dispatcher.BeginInvoke(new Action(ShowFromTray));
+        menu.UndoImportRequested += (_, _) =>
+            Dispatcher.BeginInvoke(new Action(async () => await UndoLastSmartImportAsync(true)));
+        menu.ExitRequested += (_, _) => Dispatcher.BeginInvoke(new Action(ExitFromTray));
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_trayMenuWindow, menu))
+            {
+                _trayMenuWindow = null;
+            }
+        };
+        menu.ShowNearCursor();
     }
 
     private void ShowFromTray()
@@ -486,8 +528,12 @@ public partial class MainWindow : Window
             _trayIcon = null;
         }
 
-        _trayMenu?.Dispose();
-        _trayMenu = null;
+        if (_trayMenuWindow is { } trayMenuWindow)
+        {
+            _trayMenuWindow = null;
+            trayMenuWindow.Close();
+        }
+
         _trayIconImage?.Dispose();
         _trayIconImage = null;
     }
@@ -514,8 +560,8 @@ public partial class MainWindow : Window
             var savedCloseToTray = await _backend.Settings.LoadAsync<bool?>(CloseToTraySettingKey);
             _closeToTray = savedCloseToTray ?? true;
             await RestoreStartWithWindowsPreferenceAsync();
-            var savedCheckUpdatesOnStartup = await _backend.Settings.LoadAsync<bool?>(CheckUpdatesOnStartupSettingKey);
-            _checkUpdatesOnStartup = savedCheckUpdatesOnStartup ?? false;
+            var savedAutoCheckUpdates = await _backend.Settings.LoadAsync<bool?>(AutoCheckUpdatesSettingKey);
+            _autoCheckUpdates = savedAutoCheckUpdates ?? true;
 
             var panel = await _backend.Layout.GetPanelAsync(PanelId);
             _panelCreatedAt = panel.CreatedAt;
@@ -555,10 +601,7 @@ public partial class MainWindow : Window
             _applyingLayout = false;
         }
 
-        if (_checkUpdatesOnStartup)
-        {
-            _ = CheckUpdatesAsync(showProgress: false);
-        }
+        ApplyAutoUpdateCheckState(checkImmediately: true);
 
         UpdateTitleBarCompactMode();
     }
@@ -923,6 +966,7 @@ public partial class MainWindow : Window
 
     private async void SmartImport_Click(object sender, RoutedEventArgs e)
     {
+        _smartImportBulkConflictDecision = null;
         try
         {
             if (!SmartImportDialog.ShowConfirm(this))
@@ -941,14 +985,30 @@ public partial class MainWindow : Window
         {
             ShowError("智能导入失败", ex);
         }
+        finally
+        {
+            _smartImportBulkConflictDecision = null;
+        }
     }
 
     private DuplicateNameDecision ResolveSmartImportConflict(DuplicateNameConflict conflict)
     {
-        return SmartImportDialog.ShowConflict(
+        if (_smartImportBulkConflictDecision is { } bulkDecision)
+        {
+            return bulkDecision;
+        }
+
+        var decision = SmartImportDialog.ShowConflict(
             this,
             conflict,
-            Path.Combine(_backend.Paths.ManagedStorageDirectory, "覆盖备份"));
+            Path.Combine(_backend.Paths.ManagedStorageDirectory, "覆盖备份"),
+            out var applyToAll);
+        if (applyToAll)
+        {
+            _smartImportBulkConflictDecision = decision;
+        }
+
+        return decision;
     }
 
     private bool ShowSmartImportResult(SmartImportResult result)
@@ -988,10 +1048,7 @@ public partial class MainWindow : Window
 
     private void UpdateSmartImportUndoState()
     {
-        if (_trayUndoImportItem is not null)
-        {
-            _trayUndoImportItem.Enabled = _viewModel.CanUndoSmartImport;
-        }
+        _trayMenuWindow?.SetUndoAvailable(_viewModel.CanUndoSmartImport);
     }
 
     private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -1026,6 +1083,7 @@ public partial class MainWindow : Window
     {
         try
         {
+            ClearSelection();
             await _viewModel.SetDisplayModeAsync(mode);
         }
         catch (Exception ex)
@@ -1316,7 +1374,7 @@ public partial class MainWindow : Window
     {
         if (toggleAll)
         {
-            await _viewModel.ToggleAllCategoriesAsync();
+            await _viewModel.ToggleAllCategoriesAsync(!category.IsExpanded);
             return;
         }
 
@@ -1693,9 +1751,29 @@ public partial class MainWindow : Window
     private void MainWindow_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         var card = FindAncestor<Border>(e.OriginalSource as DependencyObject);
+        var controlPressed = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         if (card?.Tag is DesktopItemViewModel clickedItem)
         {
-            SetSelectedItem(clickedItem);
+            if (controlPressed)
+            {
+                ToggleSelection(clickedItem);
+            }
+            else if (_selectedItems.Count > 1 && _selectedItems.Contains(clickedItem))
+            {
+                // Keep the group while the pointer is down so a drag can move
+                // all selected items; a plain click collapses on mouse up.
+                _pendingSelectionCollapse = clickedItem;
+            }
+            else
+            {
+                SetSelectedItem(clickedItem);
+            }
+        }
+        else if (controlPressed ||
+                 FindAncestor<ItemsControl>(e.OriginalSource as DependencyObject)?.Tag as string == "FileItemArea")
+        {
+            // Blank clicks inside the file grid are handled by the marquee
+            // handlers, which clear or keep the selection on mouse up.
         }
         else
         {
@@ -1732,12 +1810,18 @@ public partial class MainWindow : Window
 
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         var controlPressed = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
-        if (controlPressed && (key is Key.C or Key.X) && _selectedItem is { IsMissing: false } item)
+        var selectedPaths = _selectedItems
+            .Where(item => item is { IsMissing: false })
+            .Select(item => item.Path)
+            .Where(IsFileSystemPathPresent)
+            .Distinct()
+            .ToArray();
+        if (controlPressed && (key is Key.C or Key.X) && selectedPaths.Length > 0)
         {
             e.Handled = true;
             try
             {
-                SetWindowsFileClipboard(item.Path, cut: key == Key.X);
+                SetWindowsFileClipboard(selectedPaths, cut: key == Key.X);
             }
             catch (Exception ex)
             {
@@ -1747,22 +1831,27 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!controlPressed && key == Key.Delete && _selectedItem is { } selectedItem)
+        if (!controlPressed && key == Key.Delete && _selectedItems.Count > 0)
         {
             e.Handled = true;
-            _ = DeleteSelectedItemAsync(selectedItem);
+            _ = DeleteSelectedItemsAsync(_selectedItems.ToList());
         }
     }
 
-    private static void SetWindowsFileClipboard(string path, bool cut)
+    private static void SetWindowsFileClipboard(IReadOnlyList<string> paths, bool cut)
     {
-        if (!IsFileSystemPathPresent(path))
+        var fullPaths = paths
+            .Where(IsFileSystemPathPresent)
+            .Select(Path.GetFullPath)
+            .Distinct()
+            .ToArray();
+        if (fullPaths.Length == 0)
         {
-            throw new FileNotFoundException("项目已不存在，无法复制或剪切。", path);
+            throw new FileNotFoundException("项目已不存在，无法复制或剪切。");
         }
 
         var data = new DataObject();
-        data.SetData(DataFormats.FileDrop, new[] { Path.GetFullPath(path) }, autoConvert: false);
+        data.SetData(DataFormats.FileDrop, fullPaths, autoConvert: false);
         data.SetData(
             "Preferred DropEffect",
             new MemoryStream(BitConverter.GetBytes((int)(cut ? DragDropEffects.Move : DragDropEffects.Copy))),
@@ -1770,19 +1859,207 @@ public partial class MainWindow : Window
         System.Windows.Clipboard.SetDataObject(data, copy: true);
     }
 
-    private void SetSelectedItem(DesktopItemViewModel? item)
+    private void SetSelectedItem(DesktopItemViewModel? item) =>
+        SetSelection(item is null ? Array.Empty<DesktopItemViewModel>() : new[] { item });
+
+    private void ClearSelection() => SetSelection(Array.Empty<DesktopItemViewModel>());
+
+    private void SetSelection(IEnumerable<DesktopItemViewModel> items)
     {
-        if (ReferenceEquals(_selectedItem, item))
+        var next = items.Distinct().ToList();
+        foreach (var item in _selectedItems.Except(next).ToList())
+        {
+            item.SetSelected(false);
+        }
+
+        foreach (var item in next)
+        {
+            item.SetSelected(true);
+        }
+
+        _selectedItems.Clear();
+        _selectedItems.AddRange(next);
+    }
+
+    private void ToggleSelection(DesktopItemViewModel item)
+    {
+        if (_selectedItems.Remove(item))
+        {
+            item.SetSelected(false);
+            return;
+        }
+
+        _selectedItems.Add(item);
+        item.SetSelected(true);
+    }
+
+    private void FileItemArea_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _pendingSelectionCollapse = null;
+        _marqueeCandidate = false;
+        _marqueeActive = false;
+        var source = e.OriginalSource as DependencyObject;
+        if (FindAncestor<Border>(source)?.Tag is DesktopItemViewModel)
         {
             return;
         }
 
-        _selectedItem?.SetSelected(false);
-        _selectedItem = item;
-        _selectedItem?.SetSelected(true);
+        if (FindAncestor<TextBox>(source) is not null || FindAncestor<Button>(source) is not null ||
+            FindAncestor<Thumb>(source) is not null ||
+            FindAncestor<System.Windows.Controls.Primitives.ScrollBar>(source) is not null)
+        {
+            return;
+        }
+
+        var additive = (Keyboard.Modifiers & ModifierKeys.Control) != 0 || IsShiftPressed();
+        _marqueeCandidate = true;
+        _marqueeStartPoint = e.GetPosition(MarqueeLayer);
+        _marqueeBaseSelection = additive ? _selectedItems.ToList() : new List<DesktopItemViewModel>();
+        if (!additive)
+        {
+            ClearSelection();
+        }
     }
 
-    private async Task DeleteSelectedItemAsync(DesktopItemViewModel item)
+    private void FileItemArea_PreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_marqueeCandidate && !_marqueeActive)
+        {
+            return;
+        }
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            EndMarquee();
+            return;
+        }
+
+        if (!_marqueeActive)
+        {
+            var start = e.GetPosition(MarqueeLayer);
+            if (Math.Abs(start.X - _marqueeStartPoint.X) < SystemParameters.MinimumHorizontalDragDistance &&
+                Math.Abs(start.Y - _marqueeStartPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
+            {
+                return;
+            }
+
+            _marqueeActive = true;
+            _marqueeCaptureTarget = sender as ItemsControl;
+            _marqueeCaptureTarget?.CaptureMouse();
+            _marqueeCards = CollectVisibleItemCards();
+            MarqueeRect.Visibility = Visibility.Visible;
+        }
+
+        var current = e.GetPosition(MarqueeLayer);
+        var viewport = new Rect(0, 0, MarqueeLayer.ActualWidth, MarqueeLayer.ActualHeight);
+        var rect = Rect.Intersect(new Rect(_marqueeStartPoint, current), viewport);
+        if (rect.IsEmpty)
+        {
+            MarqueeRect.Visibility = Visibility.Collapsed;
+            e.Handled = true;
+            return;
+        }
+
+        Canvas.SetLeft(MarqueeRect, rect.X);
+        Canvas.SetTop(MarqueeRect, rect.Y);
+        MarqueeRect.Width = Math.Max(0, rect.Width);
+        MarqueeRect.Height = Math.Max(0, rect.Height);
+        UpdateMarqueeSelection(rect);
+        e.Handled = true;
+    }
+
+    private void FileItemArea_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_marqueeActive)
+        {
+            EndMarquee();
+            e.Handled = true;
+            return;
+        }
+
+        if (!_marqueeCandidate)
+        {
+            return;
+        }
+
+        _marqueeCandidate = false;
+        _marqueeBaseSelection.Clear();
+        if ((Keyboard.Modifiers & ModifierKeys.Control) == 0 && !IsShiftPressed())
+        {
+            ClearSelection();
+        }
+    }
+
+    private void EndMarquee()
+    {
+        if (_marqueeCaptureTarget is not null)
+        {
+            _marqueeCaptureTarget.ReleaseMouseCapture();
+            _marqueeCaptureTarget = null;
+        }
+
+        MarqueeRect.Visibility = Visibility.Collapsed;
+        MarqueeRect.Width = 0;
+        MarqueeRect.Height = 0;
+        _marqueeCandidate = false;
+        _marqueeActive = false;
+        _marqueeBaseSelection.Clear();
+        _marqueeCards.Clear();
+    }
+
+    private void UpdateMarqueeSelection(Rect bounds)
+    {
+        var hits = new List<DesktopItemViewModel>();
+        foreach (var card in _marqueeCards)
+        {
+            if (!card.IsVisible || card.ActualWidth <= 0 || card.ActualHeight <= 0 ||
+                card.Tag is not DesktopItemViewModel item)
+            {
+                continue;
+            }
+
+            try
+            {
+                var cardRect = new Rect(card.TranslatePoint(new Point(0, 0), MarqueeLayer), card.RenderSize);
+                if (cardRect.IntersectsWith(bounds))
+                {
+                    hits.Add(item);
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // The card is being re-templated; the next move will pick it up.
+            }
+        }
+
+        SetSelection(_marqueeBaseSelection.Concat(hits));
+    }
+
+    private List<Border> CollectVisibleItemCards()
+    {
+        var cards = new List<Border>();
+        CollectItemCards(CategoryScroll, cards);
+        return cards;
+    }
+
+    private static void CollectItemCards(DependencyObject parent, List<Border> cards)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(parent); index++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, index);
+            if (child is Border { Tag: DesktopItemViewModel } border && border.IsVisible)
+            {
+                cards.Add(border);
+            }
+
+            CollectItemCards(child, cards);
+        }
+    }
+
+    private Task DeleteSelectedItemAsync(DesktopItemViewModel item) =>
+        DeleteSelectedItemsAsync(new[] { item });
+
+    private async Task DeleteSelectedItemsAsync(IReadOnlyList<DesktopItemViewModel> items)
     {
         if (_viewModel.IsSmartMode)
         {
@@ -1790,43 +2067,67 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (item.IsRecentItem)
+        var snapshot = items.Distinct().ToList();
+        foreach (var recentItem in snapshot.Where(item => item.IsRecentItem))
         {
             try
             {
-                await _viewModel.RemoveRecentItemAsync(item);
-                SetSelectedItem(null);
+                await _viewModel.RemoveRecentItemAsync(recentItem);
             }
             catch (Exception ex)
             {
                 ShowError("移除最近打开记录失败", ex);
             }
-
-            return;
         }
 
-        var itemPath = item.Path;
-        try
+        var paths = snapshot
+            .Where(item => !item.IsRecentItem)
+            .Select(item => item.Path)
+            .Distinct()
+            .ToList();
+        var deletedPaths = new List<string>();
+        Exception? firstError = null;
+        foreach (var path in paths)
         {
-            if (IsFileSystemPathPresent(itemPath))
+            try
             {
-                var deleted = await _shell.DeleteToRecycleBinAsync(itemPath, new WindowInteropHelper(this).Handle);
-                if (!deleted && IsFileSystemPathPresent(itemPath))
+                if (IsFileSystemPathPresent(path))
                 {
-                    return;
+                    var deleted = await _shell.DeleteToRecycleBinAsync(
+                        path,
+                        new WindowInteropHelper(this).Handle);
+                    if (!deleted && IsFileSystemPathPresent(path))
+                    {
+                        continue;
+                    }
                 }
-            }
 
-            await _viewModel.RemoveDeletedItemsAsync(new[] { itemPath });
-            if (!IsFileSystemPathPresent(itemPath))
+                deletedPaths.Add(path);
+            }
+            catch (Exception ex)
             {
-                SetSelectedItem(null);
+                firstError ??= ex;
             }
         }
-        catch (Exception ex)
+
+        if (deletedPaths.Count > 0)
         {
-            ShowError("移入回收站失败", ex);
+            try
+            {
+                await _viewModel.RemoveDeletedItemsAsync(deletedPaths);
+            }
+            catch (Exception ex)
+            {
+                firstError ??= ex;
+            }
         }
+
+        if (firstError is not null)
+        {
+            ShowError("移入回收站失败", firstError);
+        }
+
+        ClearSelection();
     }
 
     private void BeginItemNameEdit(TextBox textBox)
@@ -2166,6 +2467,26 @@ public partial class MainWindow : Window
                Guid.TryParse(e.Data.GetData(InternalItemDataFormat) as string, out itemId);
     }
 
+    private static bool TryGetDraggedItemIds(DragEventArgs e, out List<Guid> itemIds)
+    {
+        itemIds = new List<Guid>();
+        if (!e.Data.GetDataPresent(InternalItemIdsDataFormat) ||
+            e.Data.GetData(InternalItemIdsDataFormat) is not string raw)
+        {
+            return false;
+        }
+
+        foreach (var part in raw.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (Guid.TryParse(part, out var id))
+            {
+                itemIds.Add(id);
+            }
+        }
+
+        return itemIds.Count > 0;
+    }
+
     private static bool TryGetDraggedItemCategoryId(DragEventArgs e, out Guid categoryId)
     {
         categoryId = Guid.Empty;
@@ -2187,7 +2508,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (TryGetDraggedCategoryId(e, out _) || HasFileDrop(e))
+        if (TryGetDraggedCategoryId(e, out _) || TryGetDraggedItemIds(e, out _) || HasFileDrop(e))
         {
             e.Effects = DragDropEffects.Move;
             border.BorderBrush = (Brush)FindResource("SkyBrush");
@@ -2235,7 +2556,8 @@ public partial class MainWindow : Window
 
     private static DragDropEffects GetCategoryHeaderDropEffect(DragEventArgs e)
     {
-        var requestedEffect = TryGetDraggedCategoryId(e, out _) || TryGetDraggedItemId(e, out _)
+        var requestedEffect = TryGetDraggedCategoryId(e, out _) || TryGetDraggedItemId(e, out _) ||
+                              TryGetDraggedItemIds(e, out _)
             ? DragDropEffects.Move
             : HasFileDrop(e) ? DragDropEffects.Move : DragDropEffects.None;
         return (e.AllowedEffects & requestedEffect) != 0
@@ -2337,6 +2659,28 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (TryGetDraggedItemIds(e, out var draggedItemIds))
+        {
+            var idsToMove = draggedItemIds
+                .Where(id => category.Items.All(item => item.Id != id))
+                .ToList();
+            if (idsToMove.Count > 0)
+            {
+                try
+                {
+                    await _viewModel.MoveItemsToCategoryAsync(idsToMove, category);
+                }
+                catch (Exception ex)
+                {
+                    ShowError("移动所选项目失败", ex);
+                }
+            }
+
+            ClearSelection();
+            e.Effects = DragDropEffects.Move;
+            return;
+        }
+
         if (TryGetDraggedItemId(e, out var itemId))
         {
             if (e.Data.GetDataPresent(InternalItemCategoryDataFormat) &&
@@ -2360,6 +2704,7 @@ public partial class MainWindow : Window
             try
             {
                 await _viewModel.MoveItemToCategoryAsync(itemId, category);
+                ClearSelection();
             }
             catch (Exception ex)
             {
@@ -2634,6 +2979,14 @@ public partial class MainWindow : Window
     private void FileCard_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
         _dragCandidate = null;
+        if (_pendingSelectionCollapse is { } collapseItem && !_selectionDragStarted &&
+            _selectedItems.Contains(collapseItem))
+        {
+            SetSelectedItem(collapseItem);
+        }
+
+        _pendingSelectionCollapse = null;
+        _selectionDragStarted = false;
     }
 
     private async void MainWindow_PreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
@@ -2644,7 +2997,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        SetSelectedItem(item);
+        if (!_selectedItems.Contains(item))
+        {
+            SetSelectedItem(item);
+        }
+
         e.Handled = true;
 
         // GetCursorPos returns physical screen pixels, which is the coordinate
@@ -2788,10 +3145,32 @@ public partial class MainWindow : Window
             return;
         }
 
+        _pendingSelectionCollapse = null;
+        _selectionDragStarted = true;
+        var dragItems = _selectedItems.Count > 1 && _selectedItems.Contains(item)
+            ? _selectedItems
+                .Where(entry => entry.CanReorder && !entry.IsMissing && IsFileSystemPathPresent(entry.Path))
+                .ToList()
+            : new List<DesktopItemViewModel>();
+        if (dragItems.Count == 0)
+        {
+            dragItems.Add(item);
+        }
+
+        var paths = dragItems.Select(entry => Path.GetFullPath(entry.Path)).Distinct().ToArray();
         var data = new DataObject();
-        data.SetData(DataFormats.FileDrop, new[] { item.Path });
-        data.SetData(InternalItemDataFormat, item.Id.ToString("D"));
-        data.SetData(InternalItemCategoryDataFormat, item.Model.CategoryId.ToString("D"));
+        data.SetData(DataFormats.FileDrop, paths);
+        if (dragItems.Count == 1)
+        {
+            data.SetData(InternalItemDataFormat, dragItems[0].Id.ToString("D"));
+            data.SetData(InternalItemCategoryDataFormat, dragItems[0].Model.CategoryId.ToString("D"));
+        }
+        else
+        {
+            data.SetData(
+                InternalItemIdsDataFormat,
+                string.Join(";", dragItems.Select(entry => entry.Id.ToString("D"))));
+        }
 
         try
         {
@@ -2802,12 +3181,21 @@ public partial class MainWindow : Window
 
             if (effect == DragDropEffects.Move && IsDesktopDropTarget())
             {
-                await _viewModel.MoveItemToDesktopAsync(item);
+                if (dragItems.Count > 1)
+                {
+                    await _viewModel.MoveItemsToDesktopAsync(dragItems);
+                }
+                else
+                {
+                    await _viewModel.MoveItemToDesktopAsync(dragItems[0]);
+                }
+
+                ClearSelection();
             }
         }
         catch (Exception ex)
         {
-            ShowError("移动项目到桌面失败", ex);
+            ShowError(dragItems.Count > 1 ? "移动所选项目到桌面失败" : "移动项目到桌面失败", ex);
         }
 
         e.Handled = true;
@@ -2885,14 +3273,23 @@ public partial class MainWindow : Window
             ? Colors.White
             : Color.FromRgb(0x0B, 0x24, 0x47));
         SetAppearanceBrush("CategorySurfaceBrush", transparent
-            ? Color.FromArgb(0x33, 0xFC, 0xFE, 0xFF)
-            : Color.FromRgb(0xFC, 0xFE, 0xFF));
+            ? Color.FromArgb(0x2E, 0xFC, 0xFE, 0xFF)
+            : Color.FromRgb(0xF5, 0xFA, 0xFE));
         SetAppearanceBrush("CategoryHeaderSurfaceBrush", transparent
-            ? Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF)
-            : Colors.White);
+            ? Color.FromArgb(0x2E, 0xFC, 0xFE, 0xFF)
+            : Color.FromRgb(0xF5, 0xFA, 0xFE));
         SetAppearanceBrush("CategoryBorderBrush", transparent
-            ? Colors.Transparent
-            : Color.FromRgb(0xE5, 0xEE, 0xF6));
+            ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)
+            : Colors.Transparent);
+        // The mode switch and the search field read as filled control strips,
+        // so the window does not stack a second and third outline under its own
+        // frame. Category groups rely on their tint alone in the opaque theme.
+        SetAppearanceBrush("ModeTrackSurfaceBrush", transparent
+            ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)
+            : Color.FromRgb(0xE7, 0xF0, 0xFA));
+        SetAppearanceBrush("SearchFieldSurfaceBrush", transparent
+            ? Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF)
+            : Color.FromRgb(0xF2, 0xF7, 0xFD));
         // File objects stay lightweight in both appearances: show only the
         // icon and label without an individual tile background or outline.
         SetAppearanceBrush("FileItemSurfaceBrush", Colors.Transparent);
@@ -2909,19 +3306,20 @@ public partial class MainWindow : Window
         SetAppearanceBrush("SettingsDialogBorderBrush", transparent
             ? Color.FromArgb(0x90, 0xFF, 0xFF, 0xFF)
             : Color.FromRgb(0xD9, 0xE8, 0xF5));
-        SetAppearanceBrush("SettingsItemSurfaceBrush", transparent
-            ? Color.FromArgb(0x55, 0xFC, 0xFE, 0xFF)
-            : Color.FromRgb(0xF7, 0xFB, 0xFF));
+        // 设置弹窗始终是白色不透明底；分组卡片也使用同一白底，
+        // 靠细边框和分割线区分区域，避免在白色弹窗里再叠一层浅蓝底。
+        SetAppearanceBrush("SettingsItemSurfaceBrush", Colors.White);
         SetAppearanceBrush("SettingsItemBorderBrush", transparent
             ? Color.FromArgb(0x80, 0xFF, 0xFF, 0xFF)
             : Color.FromRgb(0xE1, 0xEC, 0xF6));
+        SetAppearanceBrush("SettingsRowDividerBrush", Color.FromRgb(0xE3, 0xEE, 0xF9));
         SetAppearanceBrush("SettingsActionSurfaceBrush", transparent
             ? Color.FromArgb(0x33, 0xEE, 0xF8, 0xFF)
             : Color.FromRgb(0xEE, 0xF8, 0xFF));
         SetAppearanceBrush("SettingsActionBorderBrush", transparent
             ? Color.FromArgb(0x80, 0xA9, 0xD3, 0xFA)
             : Color.FromRgb(0xA9, 0xD3, 0xFA));
-        Resources["CategoryBorderThickness"] = new Thickness(transparent ? 0 : 1);
+        Resources["CategoryBorderThickness"] = new Thickness(transparent ? 1 : 0);
         Resources["FileItemBorderThickness"] = new Thickness(0);
         Resources["NewCategoryBorderThickness"] = new Thickness(transparent ? 0 : 1);
 
@@ -3000,6 +3398,32 @@ public partial class MainWindow : Window
         SettingsDialog.Width = Math.Max(0, e.NewSize.Width - SettingsOverlay.Padding.Left - SettingsOverlay.Padding.Right);
     }
 
+    private void ShellContent_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (ShellContent is null || ShellFrame is null || e.NewSize.Width <= 0 || e.NewSize.Height <= 0)
+        {
+            return;
+        }
+
+        // A Border only rounds its own background; it does not clip children.
+        // Mask all state layers (settings dim, marquee, hover tints and future
+        // overlays) with the same inner 17 DIP silhouette as the normal shell.
+        // OpacityMask is used instead of Clip so resize handles keep their full
+        // hit area in the corners.
+        var rect = new Rect(0, 0, e.NewSize.Width, e.NewSize.Height);
+        var innerRadius = Math.Max(0, ShellFrame.CornerRadius.TopLeft - ShellFrame.BorderThickness.Left);
+        var maskGeometry = new RectangleGeometry(rect, innerRadius, innerRadius);
+        var maskDrawing = new GeometryDrawing(System.Windows.Media.Brushes.White, null, maskGeometry);
+        ShellContent.OpacityMask = new DrawingBrush(maskDrawing)
+        {
+            Stretch = Stretch.Fill,
+            Viewbox = rect,
+            ViewboxUnits = BrushMappingMode.Absolute,
+            Viewport = rect,
+            ViewportUnits = BrushMappingMode.Absolute
+        };
+    }
+
     private void SettingsClose_Click(object sender, RoutedEventArgs e) =>
         SettingsOverlay.Visibility = Visibility.Collapsed;
 
@@ -3018,6 +3442,40 @@ public partial class MainWindow : Window
         }
     }
 
+    private void FeedbackEmail_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("mailto:support@lumaforge.cn")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            // Opening the mail client is best-effort; the address stays visible.
+        }
+    }
+
+    private void ApplyAutoUpdateCheckState(bool checkImmediately)
+    {
+        if (!_autoCheckUpdates)
+        {
+            _updateCheckTimer.Stop();
+            return;
+        }
+
+        if (!_updateCheckTimer.IsEnabled)
+        {
+            _updateCheckTimer.Start();
+        }
+
+        if (checkImmediately)
+        {
+            _ = CheckUpdatesAsync(showProgress: false);
+        }
+    }
+
     private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
     {
         await CheckUpdatesAsync(showProgress: true);
@@ -3025,6 +3483,12 @@ public partial class MainWindow : Window
 
     private async Task CheckUpdatesAsync(bool showProgress)
     {
+        if (_isCheckingUpdates)
+        {
+            return;
+        }
+
+        _isCheckingUpdates = true;
         CheckUpdatesButton.IsEnabled = false;
         DownloadUpdateButton.Visibility = Visibility.Collapsed;
         if (showProgress)
@@ -3059,10 +3523,12 @@ public partial class MainWindow : Window
                 UpdateStatusText.Text = $"发现新版本 {remoteVersion}：{manifest.Notes}";
                 UpdateStatusText.Visibility = Visibility.Visible;
                 DownloadUpdateButton.Visibility = Visibility.Visible;
+                NotifyUpdateAvailable(remoteVersion, showProgress);
             }
             else
             {
                 _availableUpdate = null;
+                _notifiedUpdateVersion = null;
                 UpdateStatusText.Text = $"已是最新版本（{currentVersion}）";
                 UpdateStatusText.Visibility = Visibility.Visible;
             }
@@ -3074,7 +3540,37 @@ public partial class MainWindow : Window
         }
         finally
         {
+            _isCheckingUpdates = false;
             CheckUpdatesButton.IsEnabled = true;
+        }
+    }
+
+    private void NotifyUpdateAvailable(Version remoteVersion, bool userInitiated)
+    {
+        var versionText = remoteVersion.ToString();
+        if (string.Equals(_notifiedUpdateVersion, versionText, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _notifiedUpdateVersion = versionText;
+        if (userInitiated)
+        {
+            // 手动检查的结果已经显示在设置页，不再重复弹托盘提示。
+            return;
+        }
+
+        try
+        {
+            _trayIcon?.ShowBalloonTip(
+                6000,
+                "DeskZone 有新版本",
+                $"发现新版本 {versionText}，打开设置即可下载更新。",
+                Forms.ToolTipIcon.Info);
+        }
+        catch
+        {
+            // 托盘气泡只是提醒，失败不影响后台检查结果。
         }
     }
 
@@ -3242,7 +3738,7 @@ public partial class MainWindow : Window
         SyncSettingsControls();
     }
 
-    private async void SettingsCheckUpdatesOnStartup_Click(object sender, RoutedEventArgs e)
+    private async void SettingsAutoCheckUpdates_Click(object sender, RoutedEventArgs e)
     {
         if (_applyingSettings || sender is not System.Windows.Controls.CheckBox toggle)
         {
@@ -3250,19 +3746,20 @@ public partial class MainWindow : Window
         }
 
         var requestedValue = toggle.IsChecked == true;
-        var previousValue = _checkUpdatesOnStartup;
         try
         {
-            await _backend.Settings.SaveAsync(CheckUpdatesOnStartupSettingKey, requestedValue);
-            _checkUpdatesOnStartup = requestedValue;
+            await _backend.Settings.SaveAsync(AutoCheckUpdatesSettingKey, requestedValue);
         }
         catch (Exception ex)
         {
-            _checkUpdatesOnStartup = previousValue;
             ShowError("保存更新检查设置失败", ex);
+            SyncSettingsControls();
+            return;
         }
 
+        _autoCheckUpdates = requestedValue;
         SyncSettingsControls();
+        ApplyAutoUpdateCheckState(checkImmediately: _autoCheckUpdates);
     }
 
     private void SettingsOpenDataFolder_Click(object sender, RoutedEventArgs e)
@@ -3401,8 +3898,9 @@ public partial class MainWindow : Window
         _closeToTray = savedCloseToTray ?? _closeToTray;
         await RestoreStartWithWindowsPreferenceAsync();
 
-        var savedCheckUpdatesOnStartup = await _backend.Settings.LoadAsync<bool?>(CheckUpdatesOnStartupSettingKey);
-        _checkUpdatesOnStartup = savedCheckUpdatesOnStartup ?? _checkUpdatesOnStartup;
+        var savedAutoCheckUpdates = await _backend.Settings.LoadAsync<bool?>(AutoCheckUpdatesSettingKey);
+        _autoCheckUpdates = savedAutoCheckUpdates ?? _autoCheckUpdates;
+        ApplyAutoUpdateCheckState(checkImmediately: false);
 
         var panel = await _backend.Layout.GetPanelAsync(PanelId);
         if (panel is not null)
@@ -3456,7 +3954,7 @@ public partial class MainWindow : Window
             SettingsTransparencyToggle.IsChecked = _transparentMode;
             SettingsCloseToTrayToggle.IsChecked = _closeToTray;
             SettingsStartWithWindowsToggle.IsChecked = _startWithWindows;
-            SettingsCheckUpdatesOnStartupToggle.IsChecked = _checkUpdatesOnStartup;
+            SettingsAutoCheckUpdatesToggle.IsChecked = _autoCheckUpdates;
         }
         finally
         {

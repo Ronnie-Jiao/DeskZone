@@ -24,9 +24,10 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
 }
 $OutputPath = [IO.Path]::GetFullPath($OutputPath)
 $stagePath = Join-Path $installerDirectory 'package-source'
+$setupPublishPath = Join-Path $installerDirectory 'setup-publish'
 
 # Refuse existing output so an old EXE cannot be mistaken for a successful build.
-foreach ($path in @($InstallerPath, $OutputPath, $stagePath)) {
+foreach ($path in @($InstallerPath, $OutputPath, $stagePath, $setupPublishPath)) {
     if (Test-Path -LiteralPath $path) {
         throw "输出已存在，请指定新的安装包/发布目录：$path"
     }
@@ -69,6 +70,37 @@ foreach ($path in @($definitionPath, $languageFile, $smallImageFile) + @($packag
 & (Join-Path $installerRoot 'Publish-DeskZone.ps1') -Configuration $Configuration `
     -RuntimeIdentifier $RuntimeIdentifier -OutputPath $OutputPath `
     -SelfContained ($(if ($SelfContained) { 'true' } else { 'false' }))
+
+# Publish the WPF setup application and merge its own assemblies into the
+# application payload. It shares the self-contained runtime already present in
+# the publish directory, so the installer does not carry a second runtime.
+$setupProjectPath = Join-Path $installerRoot 'SetupUi\DeskZone.Setup.csproj'
+if (-not (Test-Path -LiteralPath $setupProjectPath -PathType Leaf)) {
+    throw "找不到安装器界面项目：$setupProjectPath"
+}
+$setupPublishArguments = @(
+    'publish', $setupProjectPath,
+    '--configuration', $Configuration,
+    '--output', $setupPublishPath
+)
+if ($SelfContained) {
+    $setupPublishArguments += @('--runtime', $RuntimeIdentifier, '--self-contained', 'true')
+}
+else {
+    $setupPublishArguments += @('--self-contained', 'false')
+}
+Write-Host "正在发布 WPF 安装/卸载窗口到 $setupPublishPath ..."
+& dotnet @setupPublishArguments
+if ($LASTEXITCODE -ne 0) {
+    throw "DeskZone.Setup 发布失败，退出码：$LASTEXITCODE"
+}
+foreach ($name in @('DeskZone.Setup.exe', 'DeskZone.Setup.dll', 'DeskZone.Setup.deps.json', 'DeskZone.Setup.runtimeconfig.json')) {
+    $setupFile = Join-Path $setupPublishPath $name
+    if (-not (Test-Path -LiteralPath $setupFile -PathType Leaf)) {
+        throw "安装器界面发布结果缺少文件：$setupFile"
+    }
+    Copy-Item -LiteralPath $setupFile -Destination (Join-Path $OutputPath $name)
+}
 
 $nativeSqliteCandidates = @(
     (Join-Path $OutputPath 'e_sqlite3.dll'),

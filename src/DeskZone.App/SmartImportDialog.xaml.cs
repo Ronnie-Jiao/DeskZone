@@ -36,6 +36,10 @@ public partial class SmartImportDialog : Window
 
     public bool UndoRequested { get; private set; }
 
+    public bool ApplyToAllRequested { get; private set; }
+
+    private System.Windows.Controls.CheckBox? _applyAllCheckBox;
+
     public SmartImportDialog()
     {
         InitializeComponent();
@@ -94,11 +98,17 @@ public partial class SmartImportDialog : Window
         dialog.ShowDialog();
     }
 
-    public static DuplicateNameDecision ShowConflict(Window owner, DuplicateNameConflict conflict, string backupDirectory)
+    public static DuplicateNameDecision ShowConflict(
+        Window owner,
+        DuplicateNameConflict conflict,
+        string backupDirectory,
+        out bool applyToAll)
     {
         var dialog = CreateConflict(conflict, backupDirectory);
         Prepare(dialog, owner);
-        return dialog.ShowDialog() == true ? DuplicateNameDecision.Overwrite : DuplicateNameDecision.Skip;
+        var overwrite = dialog.ShowDialog() == true;
+        applyToAll = dialog.ApplyToAllRequested;
+        return overwrite ? DuplicateNameDecision.Overwrite : DuplicateNameDecision.Skip;
     }
 
     private static void Prepare(SmartImportDialog dialog, Window owner)
@@ -348,6 +358,8 @@ public partial class SmartImportDialog : Window
         HeaderTitle.Text = "发现同名项目";
         HeaderBadge.Visibility = Visibility.Visible;
         HeaderBadgeText.Text = "需要选择";
+        ApplyToAllRequested = false;
+        _applyAllCheckBox = null;
 
         BodyPanel.Children.Clear();
         AddIntro($"分类「{conflict.CategoryName}」中已经有同名项目。");
@@ -371,12 +383,35 @@ public partial class SmartImportDialog : Window
             NoticeKind.Danger);
 
         ConfigureFooter(
-            CreateButton("跳过", ButtonKind.Secondary, () => DialogResult = false, isDefault: true, isCancel: true),
-            CreateButton("覆盖", ButtonKind.Danger, () => DialogResult = true));
+            CreateButton("跳过", ButtonKind.Secondary, () => CompleteConflict(false), isDefault: true, isCancel: true),
+            CreateButton("覆盖", ButtonKind.Danger, () => CompleteConflict(true)));
+        AddApplyAllChoice();
+    }
+
+    private void AddApplyAllChoice()
+    {
+        _applyAllCheckBox = new System.Windows.Controls.CheckBox
+        {
+            Content = "对后续同名项目都使用本次选择",
+            Style = (Style)FindResource("ConflictCheckBox"),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 10),
+            ToolTip = "勾选后，本次导入中后续同名项目不再逐个询问，统一按这次选择的“跳过”或“覆盖”处理。"
+        };
+        FooterOptionsPanel.Children.Add(_applyAllCheckBox);
+        FooterOptionsPanel.Visibility = Visibility.Visible;
+    }
+
+    private void CompleteConflict(bool overwrite)
+    {
+        ApplyToAllRequested = _applyAllCheckBox?.IsChecked == true;
+        DialogResult = overwrite;
     }
 
     private void ConfigureFooter(params Button[] buttons)
     {
+        FooterOptionsPanel.Children.Clear();
+        FooterOptionsPanel.Visibility = Visibility.Collapsed;
         FooterPanel.Children.Clear();
         for (var index = 0; index < buttons.Length; index++)
         {

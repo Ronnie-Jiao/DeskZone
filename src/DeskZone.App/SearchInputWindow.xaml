@@ -13,8 +13,9 @@
     </Window.Resources>
     <Border Background="#01000000">
         <Grid>
+            <!-- 左侧留出主窗口搜索框的放大镜图标（12 边距 + 16 图标 + 8 间隙），右侧留出清空按钮 -->
             <TextBox x:Name="SearchInputBox"
-                     Padding="10,0,38,0"
+                     Padding="36,0,38,0"
                      BorderThickness="0"
                      Background="Transparent"
                      Foreground="White"

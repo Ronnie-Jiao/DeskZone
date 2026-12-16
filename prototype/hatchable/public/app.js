@@ -103,7 +103,7 @@ function SettingsPanel({ preferences, setPreference, onClose, onAction, updateSt
         <h3>启动与关闭</h3>
         <${SettingRow} label="开机自动启动" value=${preferences.autoStart} onChange=${v => setPreference("autoStart", v)} />
         <${SettingRow} label="启动时检查更新" value=${preferences.checkUpdatesOnStartup} onChange=${v => setPreference("checkUpdatesOnStartup", v)} />
-        <${SettingRow} label="关闭时保留到通知区域" value=${preferences.closeToTray} onChange=${v => setPreference("closeToTray", v)} />
+        <${SettingRow} label="关闭窗口时最小化到托盘" value=${preferences.closeToTray} onChange=${v => setPreference("closeToTray", v)} />
 
         <h3>数据</h3>
         <div class="data-actions">
@@ -291,7 +291,7 @@ function App() {
         <button class=${"icon-button " + (preferences.locked ? "is-active" : "")} type="button" aria-label="锁定位置" title="锁定位置" onPointerDown=${e => e.stopPropagation()} onClick=${() => setPreference("locked", !preferences.locked)}>${preferences.locked ? "▣" : "▢"}</button>
         <button class="icon-button" type="button" aria-label="设置" title="设置" onPointerDown=${e => e.stopPropagation()} onClick=${() => setSettingsOpen(true)}>⚙</button>
         <button class="icon-button collapse-button" type="button" aria-label="折叠" title="折叠" onPointerDown=${e => e.stopPropagation()} onClick=${() => setCollapsed(!collapsed)}>−</button>
-        <button class="icon-button close-button" type="button" aria-label="关闭到通知区域" title="关闭到通知区域" onPointerDown=${e => e.stopPropagation()} onClick=${() => showToast("网页原型不会关闭桌面组件")}>×</button>
+        <button class="icon-button close-button" type="button" aria-label="最小化到托盘" title="最小化到托盘" onPointerDown=${e => e.stopPropagation()} onClick=${() => showToast("网页原型不会关闭桌面组件")}>×</button>
       </header>
 
       ${!collapsed && html`<div class="panel-content">

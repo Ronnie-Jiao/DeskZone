@@ -60,27 +60,53 @@ internal static class SmartImportService
         ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".ogg", ".rmvb", ".wav", ".webm", ".wma", ".wmv"
     };
 
-    /// <summary>列出桌面顶层中可以被导入的项目（跳过隐藏/系统文件）。</summary>
+    /// <summary>
+    /// 列出桌面顶层中可以被导入的项目（跳过隐藏/系统文件）。
+    /// Windows 桌面同时显示当前用户桌面和公共桌面，因此两边都要扫描；
+    /// 安装器写入的快捷方式通常只存在于公共桌面。
+    /// </summary>
     public static IReadOnlyList<string> EnumerateDesktopPaths()
     {
-        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        if (string.IsNullOrWhiteSpace(desktop))
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var paths = new List<string>();
+
+        foreach (var desktop in EnumerateDesktopDirectories())
         {
-            desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+            if (string.IsNullOrWhiteSpace(desktop) || !Directory.Exists(desktop))
+            {
+                continue;
+            }
+
+            foreach (var info in new DirectoryInfo(desktop).EnumerateFileSystemInfos())
+            {
+                if (IsHiddenOrSystem(info) ||
+                    string.Equals(info.Name, "desktop.ini", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (seen.Add(info.FullName))
+                {
+                    paths.Add(info.FullName);
+                }
+            }
         }
 
-        if (string.IsNullOrWhiteSpace(desktop) || !Directory.Exists(desktop))
-        {
-            return Array.Empty<string>();
-        }
-
-        return new DirectoryInfo(desktop)
-            .EnumerateFileSystemInfos()
-            .Where(info => !IsHiddenOrSystem(info))
-            .Where(info => !string.Equals(info.Name, "desktop.ini", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(info => info.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(info => info.FullName)
+        return paths
+            .OrderBy(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)
             .ToArray();
+    }
+
+    private static IEnumerable<string> EnumerateDesktopDirectories()
+    {
+        var userDesktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (string.IsNullOrWhiteSpace(userDesktop))
+        {
+            userDesktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+        }
+
+        yield return userDesktop;
+        yield return Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
     }
 
     /// <summary>为桌面项目生成匹配计划；未匹配项由调用方归入“其他”。</summary>
