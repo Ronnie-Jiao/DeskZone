@@ -3656,7 +3656,7 @@ public partial class MainWindow : Window
     private static string GetCurrentVersion() =>
         Assembly.GetEntryAssembly()?.GetName().Version is { } version
             ? $"{version.Major}.{version.Minor}.{Math.Max(version.Build, 0)}"
-            : "1.2.1";
+            : "1.0.0";
 
     private sealed class UpdateManifest
     {
