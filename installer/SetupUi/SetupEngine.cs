@@ -55,12 +55,12 @@ internal sealed class SetupEngine
         if (!Directory.Exists(_sourceDirectory))
         {
             throw new InvalidOperationException(
-                $"安装源目录不存在：{_sourceDirectory}\n请运行打包生成的 DeskZone-Setup.exe，或用 --source 指定发布目录。");
+                $"安装源目录不存在：{_sourceDirectory}\n请运行打包生成的 桌序-DeskZone-Setup.exe，或用 --source 指定发布目录。");
         }
         if (!File.Exists(Path.Combine(_sourceDirectory, "DeskZone.exe")))
         {
             throw new InvalidOperationException(
-                $"安装源不完整：目录中没有 DeskZone.exe。\n{_sourceDirectory}\n请运行打包生成的 DeskZone-Setup.exe，或用 --source 指定包含 DeskZone.exe 的发布目录。");
+                $"安装源不完整：目录中没有 DeskZone.exe。\n{_sourceDirectory}\n请运行打包生成的 桌序-DeskZone-Setup.exe，或用 --source 指定包含 DeskZone.exe 的发布目录。");
         }
 
         Report(progress, 0, "准备安装");

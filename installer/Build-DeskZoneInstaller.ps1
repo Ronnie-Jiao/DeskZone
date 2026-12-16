@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $installerRoot = $PSScriptRoot
 $repoRoot = Split-Path -Parent $installerRoot
 if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
-    $InstallerPath = Join-Path $repoRoot "artifacts\windows-installer-$(Get-Date -Format yyyyMMdd-HHmmss)\DeskZone-Setup.exe"
+    $InstallerPath = Join-Path $repoRoot "artifacts\windows-installer-$(Get-Date -Format yyyyMMdd-HHmmss)\桌序-DeskZone-Setup.exe"
 }
 $InstallerPath = [IO.Path]::GetFullPath($InstallerPath)
 $installerDirectory = Split-Path -Parent $InstallerPath
@@ -166,4 +166,4 @@ $compilerVersion = [regex]::Match(($compilerOutput -join "`n"), 'Compiler engine
     SelfContained = $SelfContained
     InstallerDefinitionSHA256 = (Get-FileHash -LiteralPath $definitionPath -Algorithm SHA256).Hash
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installerDirectory 'build-receipt.json') -Encoding UTF8
-Write-Host "DeskZone 安装包已生成：$InstallerPath（$($installerFile.Length) 字节，$($manifest.Count) 个文件）"
+Write-Host "桌序安装包已生成：$InstallerPath（$($installerFile.Length) 字节，$($manifest.Count) 个文件）"

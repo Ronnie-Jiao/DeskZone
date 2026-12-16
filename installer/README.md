@@ -1,6 +1,6 @@
 # Installer
 
-官方安装入口是仓库构建出的单文件 `DeskZone-Setup.exe`。它由 Inno Setup 负责解包，真正的安装与卸载界面、文件复制、升级备份、快捷方式和卸载注册项由仓库内的 WPF 程序 `DeskZone.Setup` 完成。所有安装方式都必须遵守
+官方安装入口是仓库构建出的单文件 `桌序-DeskZone-Setup.exe`。它由 Inno Setup 负责解包，真正的安装与卸载界面、文件复制、升级备份、快捷方式和卸载注册项由仓库内的 WPF 程序 `DeskZone.Setup` 完成。所有安装方式都必须遵守
 [`docs/INSTALLATION-AND-UPDATES.md`](../docs/INSTALLATION-AND-UPDATES.md) 中的数据保留约束。
 
 ## 组成

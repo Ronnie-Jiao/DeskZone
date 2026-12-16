@@ -45,8 +45,8 @@ public partial class InstallWindow : Window
     public void SetSourceUnavailable()
     {
         ActionButton.IsEnabled = false;
-        ActionButton.ToolTip = "当前目录没有 DeskZone.exe。请运行打包生成的 DeskZone-Setup.exe，或用 --source 指定包含 DeskZone.exe 的发布目录。";
-        StatusText.Text = "未找到桌序程序文件，无法安装。请运行打包后的 DeskZone-Setup.exe。";
+        ActionButton.ToolTip = "当前目录没有 DeskZone.exe。请运行打包生成的 桌序-DeskZone-Setup.exe，或用 --source 指定包含 DeskZone.exe 的发布目录。";
+        StatusText.Text = "未找到桌序程序文件，无法安装。请运行打包后的 桌序-DeskZone-Setup.exe。";
         StatusText.Foreground = (System.Windows.Media.Brush)FindResource("SetupWarning");
         PercentText.Text = string.Empty;
     }
