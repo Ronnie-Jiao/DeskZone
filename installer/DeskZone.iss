@@ -17,7 +17,7 @@
 
 [Setup]
 AppId=DeskZone.InstallerBootstrap
-AppName=桌序 DeskZone
+AppName=桌序
 AppVersion={#GetVersionNumbersString(PublishSource + "\DeskZone.exe")}
 AppPublisher=深圳市曜构智能科技有限公司
 CreateAppDir=no
@@ -141,6 +141,6 @@ begin
 
     Arguments := '--install --source "' + StagingPath + '" --cleanup-source';
     if not Exec(SetupPath, Arguments, StagingPath, SW_SHOW, ewNoWait, ExitCode) then
-      RaiseException('无法启动桌序 DeskZone 安装窗口（系统错误代码：' + IntToStr(ExitCode) + '）。');
+      RaiseException('无法启动桌序安装窗口（系统错误代码：' + IntToStr(ExitCode) + '）。');
   end;
 end;

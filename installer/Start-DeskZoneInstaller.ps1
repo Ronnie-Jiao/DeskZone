@@ -31,7 +31,7 @@ catch {
     $failure = $_ | Out-String
     $actionName = if ($Action -eq 'Uninstall') { '卸载' } else { '安装' }
     $message = "$actionName 程序无法继续。详细错误已写入日志。"
-    $title = "桌序 DeskZone $actionName 失败"
+    $title = "桌序 $actionName 失败"
     if (-not [string]::IsNullOrWhiteSpace($logPath)) {
         try { Add-Content -LiteralPath $logPath -Value $failure -Encoding UTF8 } catch { }
         $message += "`r`n`r`n日志文件：$logPath"

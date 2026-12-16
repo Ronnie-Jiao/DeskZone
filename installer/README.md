@@ -10,7 +10,7 @@
 - `DeskZone.iss`：Inno Setup 外层包，只负责把发布目录和安装脚本解压到临时目录，不显示任何 Inno 自带向导页面（无边框 0×0 隐藏向导并自动跳过各页）。安装阶段先把解包出的载荷从 `{tmp}` 移到 `%LOCALAPPDATA%\DeskZone\SetupStaging\run-<时间>`，隐藏自身向导后以不等待方式启动 `DeskZone.Setup.exe --install --source "<暂存目录>" --cleanup-source`，然后外层安装器立即退出。这样等待安装窗口期间不会再留下 Inno 自带的默认图标任务栏按钮；暂存目录由 `DeskZone.Setup` 退出后调度清理（`--cleanup-source` 只允许清理 `SetupStaging` 目录下的子目录）。
 - `Install-DeskZone.ps1`、`Start-DeskZoneInstaller.ps1`、`Install-DeskZone.cmd`：保留为开发期 CLI / 回退入口，官方安装包不再调用其中的 WinForms 向导。
 
-安装器在 Windows“设置 → 应用 → 已安装的应用”注册 `桌序 DeskZone`，卸载命令指向已安装目录中的 `DeskZone.Setup.exe --uninstall`。普通卸载只删除程序文件、快捷方式和注册项，分类、设置、数据库和备份保留在 `%LOCALAPPDATA%\DeskZone`。卸载窗口可以额外勾选“同时移除本地数据（设置、分类布局与备份）”，默认不勾选，勾选后会在确认框中显示将被删除的完整数据目录。
+安装器在 Windows“设置 → 应用 → 已安装的应用”注册 `桌序`，卸载命令指向已安装目录中的 `DeskZone.Setup.exe --uninstall`。开始菜单和桌面快捷方式均使用中文名 `桌序.lnk`，升级时会移除旧的 `DeskZone.lnk` 快捷方式。普通卸载只删除程序文件、快捷方式和注册项，分类、设置、数据库和备份保留在 `%LOCALAPPDATA%\DeskZone`。卸载窗口可以额外勾选“同时移除本地数据（设置、分类布局与备份）”，默认不勾选，勾选后会在确认框中显示将被删除的完整数据目录。
 
 当 `DeskZone.Setup.exe` 本身就位于安装目录时，它会在退出后调度一条隐藏的 PowerShell，等待安装器进程结束再删除程序目录，避免 Windows 阻止运行中的程序删除自己。
 

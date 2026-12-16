@@ -152,7 +152,7 @@ function Set-Shortcut {
     $shortcut.Arguments = $Arguments
     $shortcut.WorkingDirectory = $WorkingDirectory
     $shortcut.IconLocation = "$TargetPath,0"
-    $shortcut.Description = '桌序 DeskZone'
+    $shortcut.Description = '桌序'
     $shortcut.Save()
 }
 
@@ -199,25 +199,12 @@ function Sync-DeskZoneDesktopShortcut {
 
     $desktopDirectory = [Environment]::GetFolderPath('DesktopDirectory')
     if ([string]::IsNullOrWhiteSpace($desktopDirectory)) {
-        throw '找不到当前用户的桌面目录，无法更新 DeskZone 快捷方式。'
+        throw '找不到当前用户的桌面目录，无法更新桌序快捷方式。'
     }
 
     $existingShortcuts = @(Get-DeskZoneDesktopShortcuts)
-    $canonicalCandidates = @(
-        $existingShortcuts |
-            Sort-Object CreationTimeUtc, Name |
-            Select-Object -First 1
-    )
-
-    $created = $false
-    if ($canonicalCandidates.Count -gt 0) {
-        $canonicalShortcut = $canonicalCandidates[0]
-        $canonicalPath = $canonicalShortcut.Path
-    }
-    else {
-        $canonicalPath = Join-Path $desktopDirectory 'DeskZone.lnk'
-        $created = $true
-    }
+    $canonicalPath = Join-Path $desktopDirectory '桌序.lnk'
+    $created = -not ($existingShortcuts | Where-Object { $_.Path -ieq $canonicalPath })
 
     Set-Shortcut `
         -ShortcutPath $canonicalPath `
@@ -225,7 +212,7 @@ function Sync-DeskZoneDesktopShortcut {
         -WorkingDirectory (Split-Path -Parent $ExecutablePath)
 
     $duplicateShortcuts = @(
-        $existingShortcuts | Where-Object { $_.Path -ne $canonicalPath }
+        $existingShortcuts | Where-Object { $_.Path -ine $canonicalPath }
     )
     foreach ($duplicate in $duplicateShortcuts) {
         Remove-ShortcutIfPresent $duplicate.Path
@@ -281,10 +268,10 @@ function Set-DeskZoneUninstallRegistration {
 
     $uninstallCommand = '"{0}" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{1}" -Action Uninstall' -f $powerShellPath, $scriptPath
     New-Item -Path $uninstallRegistryPath -Force | Out-Null
-    Set-ItemProperty -Path $uninstallRegistryPath -Name DisplayName -Value '桌序 DeskZone'
+    Set-ItemProperty -Path $uninstallRegistryPath -Name DisplayName -Value '桌序'
     Set-ItemProperty -Path $uninstallRegistryPath -Name DisplayIcon -Value $ExecutablePath
     Set-ItemProperty -Path $uninstallRegistryPath -Name InstallLocation -Value $InstallPath
-    Set-ItemProperty -Path $uninstallRegistryPath -Name Publisher -Value 'DeskZone'
+    Set-ItemProperty -Path $uninstallRegistryPath -Name Publisher -Value '深圳市曜构智能科技有限公司'
     Set-ItemProperty -Path $uninstallRegistryPath -Name UninstallString -Value $uninstallCommand
     $displayVersion = ''
     try {
@@ -394,8 +381,13 @@ function Install-DeskZone {
         }
 
         Report-Progress 75 '正在创建开始菜单快捷方式…'
-        $startMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'DeskZone.lnk'
+        $programsDirectory = [Environment]::GetFolderPath('Programs')
+        $startMenuShortcut = Join-Path $programsDirectory '桌序.lnk'
         Set-Shortcut -ShortcutPath $startMenuShortcut -TargetPath (Join-Path $InstallPath 'DeskZone.exe') -WorkingDirectory $InstallPath
+        $legacyStartMenuShortcut = Join-Path $programsDirectory 'DeskZone.lnk'
+        if (Test-Path -LiteralPath $legacyStartMenuShortcut) {
+            Remove-Item -LiteralPath $legacyStartMenuShortcut -Force -ErrorAction SilentlyContinue
+        }
 
         if (-not $hadExistingInstall) {
             Report-Progress 82 '正在设置开机自动启动…'
@@ -407,7 +399,7 @@ function Install-DeskZone {
 
         Report-Progress 100 '安装完成'
 
-        Write-Host "DeskZone 安装/升级完成。"
+        Write-Host "桌序安装/升级完成。"
         Write-Host "程序目录：$InstallPath"
         Write-Host "数据目录：$dataPath（未删除）"
         if ($backupPath) {
@@ -841,7 +833,7 @@ function Show-DeskZoneInstallWizard {
     $installerIcon = [System.Drawing.Icon]::new($iconPath)
 
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = '安装 DeskZone'
+    $form.Text = '安装桌序'
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'None'
     $form.ClientSize = New-Object System.Drawing.Size(780, 520)
@@ -878,7 +870,7 @@ function Show-DeskZoneInstallWizard {
     $headerIcon.SetBounds(24, 24, 34, 34)
     $card.Controls.Add($headerIcon)
 
-    $pageTitle = New-InstallerLabel -Text '安装 DeskZone' -FontSize 20 -Bold $true
+    $pageTitle = New-InstallerLabel -Text '安装桌序' -FontSize 20 -Bold $true
     $pageTitle.Location = New-Object System.Drawing.Point(68, 28)
     $card.Controls.Add($pageTitle)
 
@@ -933,7 +925,7 @@ function Show-DeskZoneInstallWizard {
     $card.Controls.Add($browseButton)
     $browseButton.Add_Click({
         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-        $dialog.Description = '选择 DeskZone 程序安装位置'
+        $dialog.Description = '选择桌序程序安装位置'
         $dialog.UseDescriptionForTitle = $true
         $selectedPath = Split-Path -Parent $pathBox.Text
         if (Test-Path -LiteralPath $selectedPath) {
@@ -1093,9 +1085,9 @@ function Show-DeskZoneInstallWizard {
                 $script:InstallPath = $originalInstallPath
             }
 
-            $status.Text = '安装完成。可立即打开 DeskZone。'
+            $status.Text = '安装完成。可立即打开桌序。'
             $pageTitle.Text = '安装完成'
-            $pageSubtitle.Text = 'DeskZone 已经就绪，可以开始使用。'
+            $pageSubtitle.Text = '桌序已经就绪，可以开始使用。'
             if ($installResult.DesktopShortcut.Created) {
                 $note.Text = '桌面和开始菜单快捷方式已就绪。'
             }
@@ -1163,7 +1155,7 @@ function Show-DeskZoneUninstallWizard {
     $backgroundImage = [System.Drawing.Image]::FromStream($backgroundStream)
 
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = '卸载 DeskZone'
+    $form.Text = '卸载桌序'
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'None'
     $form.ClientSize = New-Object System.Drawing.Size(780, 520)
@@ -1198,7 +1190,7 @@ function Show-DeskZoneUninstallWizard {
     $headerIcon.SetBounds(24, 24, 34, 34)
     $card.Controls.Add($headerIcon)
 
-    $pageTitle = New-InstallerLabel -Text '卸载 DeskZone' -FontSize 20 -Bold $true
+    $pageTitle = New-InstallerLabel -Text '卸载桌序' -FontSize 20 -Bold $true
     $pageTitle.Location = New-Object System.Drawing.Point(68, 28)
     $card.Controls.Add($pageTitle)
 
@@ -1315,7 +1307,7 @@ function Show-DeskZoneUninstallWizard {
         try {
             Uninstall-DeskZone -ProgressReporter $reportProgress
             $pageTitle.Text = '卸载完成'
-            $pageSubtitle.Text = 'DeskZone 程序已移除。'
+            $pageSubtitle.Text = '桌序程序已移除。'
             $note.Text = '分类、设置和备份仍保留在 %LOCALAPPDATA%\DeskZone。'
             $pathLabel.Visible = $false
             $pathContainer.Visible = $false
@@ -1361,14 +1353,15 @@ function Show-DeskZoneUninstallWizard {
 function Uninstall-DeskZone {
     param([scriptblock]$ProgressReporter)
 
-    if ($ProgressReporter) { & $ProgressReporter 10 '正在关闭 DeskZone…' }
+    if ($ProgressReporter) { & $ProgressReporter 10 '正在关闭桌序…' }
     Stop-DeskZone
 
     if ($ProgressReporter) { & $ProgressReporter 35 '正在移除快捷方式…' }
     Remove-DeskZoneStartupRegistration
 
-    $startMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'DeskZone.lnk'
+    $startMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) '桌序.lnk'
     Remove-ShortcutIfPresent $startMenuShortcut
+    Remove-ShortcutIfPresent (Join-Path ([Environment]::GetFolderPath('Programs')) 'DeskZone.lnk')
     foreach ($desktopShortcut in @(Get-DeskZoneDesktopShortcuts)) {
         Remove-ShortcutIfPresent $desktopShortcut.Path
     }
@@ -1380,7 +1373,7 @@ function Uninstall-DeskZone {
     }
 
     if ($ProgressReporter) { & $ProgressReporter 100 '卸载完成' }
-    Write-Host "DeskZone 程序已卸载。"
+    Write-Host "桌序程序已卸载。"
     Write-Host "用户数据已保留：$dataPath"
 }
 

@@ -408,7 +408,7 @@ public partial class MainWindow : Window
             _trayIcon = new Forms.NotifyIcon
             {
                 Icon = _trayIconImage,
-                Text = "DeskZone",
+                Text = "桌序",
                 Visible = true
             };
             _trayIcon.MouseUp += TrayIcon_MouseUp;

@@ -8,6 +8,8 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>DeskZone.Setup</AssemblyName>
     <RootNamespace>DeskZone.InstallerUi</RootNamespace>
+    <Product>桌序</Product>
+    <AssemblyTitle>桌序安装器</AssemblyTitle>
     <ApplicationIcon>..\..\src\DeskZone.App\Assets\DeskZoneLogo.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version>1.0.0</Version>

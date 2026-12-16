@@ -19,7 +19,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message, "桌序 DeskZone 安装器", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(ex.Message, "桌序安装器", MessageBoxButton.OK, MessageBoxImage.Error);
             return 1;
         }
 
@@ -32,7 +32,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"无法初始化安装环境：{ex.Message}", "桌序 DeskZone 安装器", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show($"无法初始化安装环境：{ex.Message}", "桌序安装器", MessageBoxButton.OK, MessageBoxImage.Error);
             return 1;
         }
 
@@ -85,7 +85,7 @@ internal static class Program
         {
             MessageBox.Show(
                 $"安装器无法继续：{ex.Message}",
-                "桌序 DeskZone 安装器",
+                "桌序安装器",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             return 1;

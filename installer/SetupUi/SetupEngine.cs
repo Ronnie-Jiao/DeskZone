@@ -21,8 +21,10 @@ namespace DeskZone.InstallerUi;
 /// </summary>
 internal sealed class SetupEngine
 {
-    private const string ProductName = "桌序 DeskZone";
+    private const string ProductName = "桌序";
     private const string PublisherName = "深圳市曜构智能科技有限公司";
+    private const string ShortcutFileName = "桌序.lnk";
+    private const string LegacyShortcutFileName = "DeskZone.lnk";
     private const string StartupValueName = "DeskZone";
     private static readonly string[] UserDataFiles =
     {
@@ -64,7 +66,7 @@ internal sealed class SetupEngine
         Report(progress, 0, "准备安装");
         token.ThrowIfCancellationRequested();
 
-        Report(progress, 5, "正在关闭 DeskZone…");
+        Report(progress, 5, "正在关闭桌序…");
         StopDeskZone();
 
         var previousInstallPath = ResolvePreviousInstallPath(installPath);
@@ -168,7 +170,7 @@ internal sealed class SetupEngine
 
     private void Uninstall(UninstallOptions options, IProgress<SetupProgress> progress, CancellationToken token)
     {
-        Report(progress, 5, "正在关闭 DeskZone…");
+        Report(progress, 5, "正在关闭桌序…");
         StopDeskZone();
         token.ThrowIfCancellationRequested();
 
@@ -521,19 +523,23 @@ internal sealed class SetupEngine
 
     private void CreateStartMenuShortcut(string installPath)
     {
-        var shortcutPath = Path.Combine(_paths.ProgramsDirectory, "DeskZone.lnk");
+        var shortcutPath = Path.Combine(_paths.ProgramsDirectory, ShortcutFileName);
         CreateShortcut(
             shortcutPath,
             Path.Combine(installPath, "DeskZone.exe"),
             installPath);
+        TryDeleteFile(Path.Combine(_paths.ProgramsDirectory, LegacyShortcutFileName));
     }
 
     private void RemoveStartMenuShortcut()
     {
-        var shortcutPath = Path.Combine(_paths.ProgramsDirectory, "DeskZone.lnk");
-        if (File.Exists(shortcutPath))
+        foreach (var fileName in new[] { ShortcutFileName, LegacyShortcutFileName })
         {
-            File.Delete(shortcutPath);
+            var shortcutPath = Path.Combine(_paths.ProgramsDirectory, fileName);
+            if (File.Exists(shortcutPath))
+            {
+                File.Delete(shortcutPath);
+            }
         }
     }
 
@@ -544,7 +550,7 @@ internal sealed class SetupEngine
         {
             if (createIfMissing)
             {
-                throw new InvalidOperationException("找不到当前用户的桌面目录，无法创建 DeskZone 快捷方式。");
+                throw new InvalidOperationException("找不到当前用户的桌面目录，无法创建桌序快捷方式。");
             }
 
             return;
@@ -557,12 +563,7 @@ internal sealed class SetupEngine
             return;
         }
 
-        var canonical = existing
-            .OrderBy(shortcut => shortcut.CreationTimeUtc)
-            .ThenBy(shortcut => shortcut.Name, StringComparer.OrdinalIgnoreCase)
-            .FirstOrDefault();
-        var canonicalPath = canonical?.Path ?? Path.Combine(desktopDirectory, "DeskZone.lnk");
-
+        var canonicalPath = Path.Combine(desktopDirectory, ShortcutFileName);
         CreateShortcut(canonicalPath, Path.Combine(installPath, "DeskZone.exe"), installPath);
 
         foreach (var duplicate in existing.Where(shortcut =>
